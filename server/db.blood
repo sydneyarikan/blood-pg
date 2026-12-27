@@ -145,7 +145,8 @@ pub enum Msg {
     Fatal(str)
     PickSide(u64)
     PickRow(u64)
-    PickEditor
+    /// A click on one value of a result.
+    PickCell { row: u64, column: u64 }
     PickPast(u64)
     PickSuggestion(u64)
     PickTab(u64)

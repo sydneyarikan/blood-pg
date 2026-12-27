@@ -199,7 +199,7 @@ priv fn draw_editor(mut a: App, width: u16, height: u16, mut v: tui.View<Msg>) {
         width: .Fill, height: .fixed(height), border: .Rounded, padding: .x(PAD), disabled: !on,
     })
     if !a.editor.is_empty() { highlight(a.editor.text(), mut v) }
-    v.on_click(.PickEditor)
+    // Clicks on it are handled in `mouse.blood`.
 }
 
 /// The columns to draw in `room` cells, each with its width. The last one may be cut short.
@@ -260,6 +260,7 @@ priv fn draw_grid(mut g: Grid, edits: Vec<Edit>, rows: u64, on_pane: bool, watch
                         }
                         if fresh is .Some(text) {
                             v.text_untrusted(text, width: width, height: .fixed(1), align: align, foreground: if edits[i].kind is .Delete { th.danger.foreground } else { th.warn.foreground }, bold: true)
+                            if !watched { v.on_click(.PickCell { row: r, column: c }) }
                             continue
                         }
                     }
@@ -267,6 +268,7 @@ priv fn draw_grid(mut g: Grid, edits: Vec<Edit>, rows: u64, on_pane: bool, watch
                         .Some(text) => v.text_untrusted(one_line(text), width: width, height: .fixed(1), align: align, foreground: th.text.foreground),
                         .None => v.text("NULL", width: width, height: .fixed(1), align: align, foreground: th.faint.foreground, italic: true),
                     }
+                    if !watched { v.on_click(.PickCell { row: r, column: c }) }
                 }
             }
             v.on_click(if watched { .PickPanel(r) } else { .PickRow(r) })
@@ -483,6 +485,7 @@ pub fn draw(mut a: App, mut v: tui.View<Msg>) {
     let panel_room = if tall { body } else { body - editor }
     // Without its border and title.
     a.panel_rows = if panel_room > 4 { panel_room - 3 } else { 1 }
+    a.areas = Areas { side_end: if with_side { (cols - width).to_u64() } else { 0 }, top: 1 + strip, editor_end: 1 + strip + editor, end: 1 + strip + body }
     v.col(width: .Fill, height: .Fill) { mut v =>
         draw_header(a, cols >= 70, mut v)
         if strip > 0 { draw_tabs(a, mut v) }

@@ -117,6 +117,8 @@ pub struct App {
     /// How far the editor is scrolled, worked out the way the toolkit does.
     pub editor_left: u64 = 0
     pub editor_top: u64 = 0
+    /// Where the panes were drawn last, for the mouse.
+    pub areas: Areas = Areas {}
     /// All tabs, or none while there is only one. The one in use has an empty place here.
     pub tabs: Vec<Tab> = []
     pub tab: u64 = 0
@@ -743,9 +745,13 @@ priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
             a.grid.table.select(row, a.grid.view.len(), a.grid_rows)
             if again { a.record = true }
         },
-        .PickEditor => {
-            a.pane = .Editor
-            a.completion = .None
+        .PickCell { row, column } => {
+            // A second click on the same value shows the whole row.
+            let again = a.pane is .Results && a.grid.table.selected == row && a.grid.column == column
+            a.pane = .Results
+            a.grid.table.select(row, a.grid.view.len(), a.grid_rows)
+            if column < a.grid.columns.len() { a.grid.column = column }
+            if again { a.record = true }
         },
         .PickSuggestion(row) => accept(mut a, row),
         .PickTab(i) => visit(mut a, i),
@@ -1058,30 +1064,20 @@ priv fn editor_key(mut a: App, ev: terminal.Event) -> tui.Action {
     .Redraw
 }
 
-priv fn wheel(mut a: App, step: i64) -> tui.Action {
-    if a.pane is .Tables {
-        let _ = a.side_table.move_by(step, a.side.len(), a.side_rows)
-    } else if a.record {
-        let last = if a.record_lines > a.grid_rows { a.record_lines - a.grid_rows } else { 0 }
-        a.record_top = std.num.clamp(a.record_top.to_i64() + step, 0, last.to_i64()).to_u64()
-    } else {
-        let _ = a.grid.table.move_by(step, a.grid.view.len(), a.grid_rows)
-        read_ahead(mut a)
-    }
-    .Redraw
-}
-
 // The order matters here: whatever is asked or opened on top gets the key first, and only then the
 // pane below. `return` ends the function as soon as someone has used the key.
 pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
     match ev {
-        .Mouse { kind, .. } => {
+        .Mouse { kind, button, col, row, .. } => {
             if a.past_open || a.export_name is .Some(_) || asking(a) { return .None }
             if !(a.panel is .None) {
                 let step: i64 = if kind == terminal.MOUSE_SCROLL_UP { -3 } else if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { 0 }
                 return if step == 0 { .None } else { panel_wheel(mut a, step) }
             }
-            return if kind == terminal.MOUSE_SCROLL_UP { wheel(mut a, -3) } else if kind == terminal.MOUSE_SCROLL_DOWN { wheel(mut a, 3) } else { .None }
+            if kind == terminal.MOUSE_PRESS && button == 0 { return mouse_press(mut a, col.to_u64(), row.to_u64()) }
+            // Outside all panes it is the active one that scrolls.
+            let under = pane_at(a.areas, col.to_u64(), row.to_u64()) ?? a.pane
+            return if kind == terminal.MOUSE_SCROLL_UP { wheel(mut a, under, -3) } else if kind == terminal.MOUSE_SCROLL_DOWN { wheel(mut a, under, 3) } else { .None }
         },
         // A paste arrives as one event. `span` says where its bytes are in `raw`.
         .Paste { span } => {

@@ -74,7 +74,7 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 
 ## Keys
 
-`F1` shows all of them.
+`F1` shows all of them. The mouse works too: click to select, click the same place again to open, and scroll with the wheel. To select text with the mouse hold `Shift`, which works in most terminals.
 
 | Where | Keys |
 |---|---|

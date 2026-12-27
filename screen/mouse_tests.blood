@@ -1,0 +1,56 @@
+/// Tests for the mouse. The events are the same as those from a terminal, with places counted from 0.
+namespace blood_pg
+
+priv fn mouse(mut a: App, kind: u8, col: u32, row: u32) { let _ = on_event(mut a, terminal.Event.Mouse { kind, button: 0, col, row, mods: 0 }, []) }
+
+test "a click into the editor makes it active and moves the cursor" {
+    let a = sample()
+    write(mut a, "select 'é日本' as x")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    put_text(mut a, "select 'é日本' as x\nfrom t")
+    a.pane = .Tables
+    let _ = screen(mut a, 120, 40)
+    let left = a.areas.side_end.to_u32() + 2
+    // Between the quote and the é.
+    mouse(mut a, terminal.MOUSE_PRESS, left + 8, 2)
+    assert a.pane is .Editor && a.editor.text()[a.editor.caret()..].clone().starts_with("é日本")
+    // On the right half of 日, which is two cells wide.
+    mouse(mut a, terminal.MOUSE_PRESS, left + 10, 2)
+    assert a.editor.text()[a.editor.caret()..].clone().starts_with("日本")
+    // Behind the end of a line, and below the last one.
+    mouse(mut a, terminal.MOUSE_PRESS, left + 60, 2)
+    assert a.editor.text()[a.editor.caret()..].clone() == "\nfrom t"
+    mouse(mut a, terminal.MOUSE_PRESS, left + 60, 8)
+    assert a.editor.caret() == a.editor.text().len()
+    // The other panes, and the header, which is none.
+    mouse(mut a, terminal.MOUSE_PRESS, 100, 30)
+    assert a.pane is .Results
+    mouse(mut a, terminal.MOUSE_PRESS, 3, 30)
+    assert a.pane is .Tables
+    mouse(mut a, terminal.MOUSE_PRESS, 100, 0)
+    assert a.pane is .Tables
+}
+
+test "the wheel scrolls what is under the pointer" {
+    let a = sample()
+    let _ = update(mut a, people(30, false))
+    let _ = update(mut a, .Idle(.None))
+    a.pane = .Editor
+    let _ = screen(mut a, 120, 40)
+    let before = a.side_table.selected
+    mouse(mut a, terminal.MOUSE_SCROLL_DOWN, 100, 30)
+    assert a.grid.table.selected == 3 && a.pane is .Editor && a.side_table.selected == before
+    mouse(mut a, terminal.MOUSE_SCROLL_DOWN, 3, 5)
+    assert a.side_table.selected > before && a.grid.table.selected == 3
+}
+
+test "a click on a value selects its column too, and the next one opens the row" {
+    let a = sample()
+    let _ = update(mut a, people(3, false))
+    let _ = update(mut a, .PickCell { row: 1, column: 1 })
+    assert a.pane is .Results && a.grid.table.selected == 1 && a.grid.column == 1 && !a.record
+    let _ = update(mut a, .PickCell { row: 1, column: 0 })
+    assert a.grid.column == 0 && !a.record
+    let _ = update(mut a, .PickCell { row: 1, column: 0 })
+    assert a.record
+}

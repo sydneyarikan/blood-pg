@@ -1,0 +1,77 @@
+/// What the mouse does in the main screen: clicks into a pane, and the wheel.
+///
+/// Rows, tabs and suggestions say themselves what a click on them means, with `on_click` where they are
+/// drawn. The toolkit then sends that message. Everything else arrives here as an event with a place on the
+/// screen, and [[pane_at]] finds out what is there.
+///
+/// The editor has to be handled here too. While another pane is active its text field is switched off, and
+/// the toolkit ignores clicks on a field that is switched off.
+namespace blood_pg
+
+/// Where the panes are, in cells. [[draw]] writes it down each time. Each end is the first row or column
+/// that is no longer part of it.
+pub struct Areas {
+    pub side_end: u64 = 0
+    pub top: u64 = 0
+    pub editor_end: u64 = 0
+    pub end: u64 = 0
+}
+
+/// The pane at a place on the screen, or nothing for the header and the lines at the bottom.
+pub fn pane_at(s: Areas, col: u64, row: u64) -> Option<Pane> {
+    if row < s.top || row >= s.end { return .None }
+    if col < s.side_end { return .Some(.Tables) }
+    .Some(if row < s.editor_end { .Editor } else { .Results })
+}
+
+/// A click that no row, tab or suggestion took.
+priv fn mouse_press(mut a: App, col: u64, row: u64) -> tui.Action {
+    let .Some(pane) = pane_at(a.areas, col, row) else { return .None }
+    a.pane = pane
+    a.completion = .None
+    // One cell of border, and beside the text one more that stays empty.
+    if pane is .Editor { move_caret(mut a.editor, col.saturating_sub(a.areas.side_end + 2) + a.editor_left, row.saturating_sub(a.areas.top + 1) + a.editor_top) }
+    .Redraw
+}
+
+priv fn press_in(mut field: tui.TextInputState, code: u32) { let _ = field.handle_key(tui.KeyEvent { code, mods: 0, kind: terminal.KEY_PRESS }) }
+
+/// Moves the cursor to a line and a column of the text, or as close to it as there is text.
+// The field has no function for this, so it walks there the way the arrow keys do.
+priv fn move_caret(mut field: tui.TextInputState, x: u64, y: u64) {
+    let line = std.num.min(y, std.num.max(field.line_count(), 1) - 1)
+    let (_, now) = field.cursor_coords()
+    if now > line { for _i in 0..now - line { press_in(mut field, terminal.KEY_UP) } } else { for _i in 0..line - now { press_in(mut field, terminal.KEY_DOWN) } }
+    press_in(mut field, terminal.KEY_HOME)
+    while true {
+        let (before, _) = field.cursor_coords()
+        let caret = field.caret()
+        if before >= x { return }
+        press_in(mut field, terminal.KEY_RIGHT)
+        let (after, on) = field.cursor_coords()
+        // At the end of the text nothing moves any more.
+        if field.caret() == caret { return }
+        // One step too far: into the next line, or past the place, behind a wide character.
+        if on != line || after > x {
+            press_in(mut field, terminal.KEY_LEFT)
+            return
+        }
+    }
+}
+
+/// Scrolls what is under the pointer, without making it the active pane.
+priv fn wheel(mut a: App, pane: Pane, step: i64) -> tui.Action {
+    if pane is .Tables {
+        let _ = a.side_table.move_by(step, a.side.len(), a.side_rows)
+    } else if pane is .Editor {
+        a.completion = .None
+        for _i in 0..3u64 { press_in(mut a.editor, if step < 0 { terminal.KEY_UP } else { terminal.KEY_DOWN }) }
+    } else if a.record {
+        let last = if a.record_lines > a.grid_rows { a.record_lines - a.grid_rows } else { 0 }
+        a.record_top = std.num.clamp(a.record_top.to_i64() + step, 0, last.to_i64()).to_u64()
+    } else {
+        let _ = a.grid.table.move_by(step, a.grid.view.len(), a.grid_rows)
+        read_ahead(mut a)
+    }
+    .Redraw
+}
