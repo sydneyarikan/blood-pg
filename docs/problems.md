@@ -43,3 +43,5 @@ Then `blood-pg docs` shows this tutorial and not your database. Open it from the
 ## It is something else
 
 Please [open an issue](https://github.com/sydneyarikan/blood-pg/issues), and say what you did and what you saw. Leave out passwords and real data.
+
+Next: [Limits and details](details.md)

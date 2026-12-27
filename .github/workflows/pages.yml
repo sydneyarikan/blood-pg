@@ -1,0 +1,46 @@
+# Puts the tutorial online at https://sydneyarikan.github.io/blood-pg/
+#
+# It runs when the tutorial changes on main, or by hand with "Run workflow" on the Actions page.
+# It needs one setting in the repository, once: Settings > Pages > Source > GitHub Actions.
+name: Tutorial
+on:
+  push:
+    branches: [main]
+    paths: ["docs/**", "manual/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+# If two changes come close together, they go online one after the other.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  tutorial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
+          sh install.sh --version 0.0.24
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      # The same command that readers use. Before that, the test makes sure the program has the newest chapters.
+      - name: Make the pages
+        run: |
+          blood pkg fetch
+          blood test -k "the chapters in the program"
+          blood run blood_pg.main -- docs site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

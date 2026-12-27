@@ -8,9 +8,9 @@
 namespace blood_pg
 
 /// The chapters in their order.
-priv const CHAPTER_FILES: [str; 14] = [
+priv const CHAPTER_FILES: [str; 15] = [
     "README.md", "installing.md", "first-steps.md", "connections.md", "looking-around.md", "queries.md", "results.md",
-    "changing-data.md", "safety.md", "snapshots.md", "server.md", "redis.md", "keys.md", "problems.md",
+    "changing-data.md", "safety.md", "snapshots.md", "server.md", "redis.md", "keys.md", "problems.md", "details.md",
 ]
 
 /// The chapter with all keys.

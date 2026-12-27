@@ -21,6 +21,7 @@ If you are new here, read the first three chapters in order. They take you from 
 11. [Redis](redis.md)
 12. [All keys](keys.md)
 13. [When something goes wrong](problems.md)
+14. [Limits and details](details.md)
 
 ## Three keys to remember
 
