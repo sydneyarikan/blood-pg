@@ -24,8 +24,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld
-          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
-          sh install.sh --version 0.0.24
+          # Downloads fail now and then, so try a few times.
+          for wait in 10 30 60 0; do
+            curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh && sh install.sh --version 0.0.24 && break
+            sleep $wait
+          done
+          "$HOME/.blood/bin/blood" --version
           rm install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       # The same command that readers use. Before that, the test makes sure the program has the newest chapters.
