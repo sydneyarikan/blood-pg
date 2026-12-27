@@ -2,6 +2,12 @@
 
 A PostgreSQL and Redis client for the terminal, written in [Blood](https://blood-lang.org). It finds the databases in your Docker containers by itself.
 
+**New here? Read the [tutorial](docs/README.md)**, or run `blood-pg docs` to open it in your browser, also without the internet.
+
+## Install
+
+Download the file for Linux from the [releases page](https://github.com/sydneyarikan/blood-pg/releases); the tutorial explains [each step](docs/installing.md). Or build it with Blood 0.0.24:
+
 ```sh
 blood build blood_pg.main -o ./blood-pg
 ln -s "$PWD/blood-pg" ~/.local/bin/blood-pg    # once, to run it from any folder
@@ -115,6 +121,8 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 | `results/` | what can be done with a result: sorting, copying, CSV, JSON, Excel, plans, charts and the map |
 | `explore/` | looking into a database: table details, search and messages |
 | `writing/` | help with writing SQL: completion and formatting |
+| `docs/` | the tutorial, in Markdown |
+| `manual/` | turns the tutorial into web pages, for `blood-pg docs`. After changing a chapter, run `blood run blood_pg.main -- embed-docs` |
 | `safety/` | the question about a missing `WHERE`, and the colours of connections |
 | `storage/` | the files it keeps: saved connections, history and kept queries |
 

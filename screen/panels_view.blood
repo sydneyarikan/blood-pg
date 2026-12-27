@@ -5,8 +5,8 @@
 namespace blood_pg
 
 /// All keys, for F1. A line without a second part is a heading.
-// A list of 72 pairs. When a line is added, the number has to change too, or it does not compile.
-pub const HELP: [(str, str); 72] = [
+// A list of 73 pairs. When a line is added, the number has to change too, or it does not compile.
+pub const HELP: [(str, str); 73] = [
     ("Anywhere", ""),
     ("F1", "this list"),
     ("F2", "search the queries you ran before"),
@@ -19,6 +19,7 @@ pub const HELP: [(str, str); 72] = [
     ("Ctrl-L", "messages that programs send with NOTIFY"),
     ("Ctrl-C", "cancel the running query"),
     ("Ctrl-Q", "quit"),
+    ("blood-pg docs", "typed in the shell: a tutorial, in your browser"),
     ("Editor", ""),
     ("F5 or Ctrl-R", "run the statement at the cursor"),
     ("F6", "run everything in the editor"),

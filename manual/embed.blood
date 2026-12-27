@@ -1,0 +1,62 @@
+/// Puts the chapters from `docs/` into the program. This is for whoever changes the tutorial:
+///
+///     blood run blood_pg.main -- embed-docs
+///
+/// It reads the Markdown files and writes `manual/pages.blood`, which is ordinary Blood code with one long
+/// text for each chapter. The chapter about keys is not written by hand at all, but made from the lists
+/// that `F1` shows. So it is always right.
+namespace blood_pg
+
+/// The chapters in their order.
+priv const CHAPTER_FILES: [str; 14] = [
+    "README.md", "installing.md", "first-steps.md", "connections.md", "looking-around.md", "queries.md", "results.md",
+    "changing-data.md", "safety.md", "snapshots.md", "server.md", "redis.md", "keys.md", "problems.md",
+]
+
+/// The chapter with all keys.
+pub fn keys_page() -> str {
+    let out = "# All keys\n\nThese are the same lists that `F1` shows. The bottom line of the screen has those that work right now.\n"
+    for (key, what) in HELP {
+        // A line without a second part is a heading.
+        if what.is_empty() { out.push("\n## $key\n\n| Key | What it does |\n|---|---|\n") } else { out.push(key_line(key, what)) }
+    }
+    out.push("\n## In a Redis database\n\n| Key | What it does |\n|---|---|\n")
+    for (key, what) in REDIS_HELP { out.push(key_line(key, what)) }
+    out.push("\nNext: [When something goes wrong](problems.md)\n")
+    out
+}
+
+priv fn key_line(key: str, what: str) -> str { "| ${key.replace("|", "\\|")} | ${what.replace("|", "\\|")} |\n" }
+
+/// `pages.blood` with these chapters.
+pub fn pages_code(chapters: Vec<(str, str)>) -> str {
+    let out = "/// The chapters of the tutorial. This file is made by `blood run blood_pg.main -- embed-docs`, so change the files in\n/// `docs/` and not this one.\nnamespace blood_pg\n\n/// The name of each file, and its text.\npub const CHAPTERS: [(str, str); ${chapters.len()}] = [\n"
+    for (file, text) in chapters { out.push("    (\"$file\", r###\"$text\"###),\n") }
+    out.push("]\n")
+    out
+}
+
+pub fn embed_manual() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.write("docs/keys.md", std.bytes.of_str(keys_page()))?
+        std.sys.Fs.write("manual/pages.blood", std.bytes.of_str(pages_code(read_chapters()?)))?
+        std.sys.Stdio.eprintln("Put ${CHAPTER_FILES.len()} chapters into manual/pages.blood")
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Cannot do it: $kind. Run this in the folder of the project.")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("A chapter is not UTF-8 text")
+            1
+        },
+    }
+}
+
+/// The chapters as they are in `docs/` now.
+pub fn read_chapters() -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(str, str)> = []
+    for file in CHAPTER_FILES { out.push((file.clone(), std.sys.Fs.read_text("docs/$file")?)) }
+    out
+}

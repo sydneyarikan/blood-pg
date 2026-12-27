@@ -1,0 +1,65 @@
+/// `blood-pg docs`: writes the tutorial to disk and opens it in the browser.
+namespace blood_pg
+
+/// The version of the program. The same number is in `package.blood`.
+pub const VERSION: str = "0.1.0"
+
+/// Writes all pages into `folder`, and returns the path of the first one.
+pub fn write_book(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    for f in book() { std.sys.Fs.write(std.path.join(folder, f.name), std.bytes.of_str(f.text))? }
+    std.path.join(folder, "index.html")
+}
+
+/// Where the pages go if nobody says otherwise.
+// Not into a hidden folder such as `~/.cache`: on Ubuntu, Firefox is not allowed to read those.
+priv fn usual_shelf() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { .None } else { .Some(std.path.join(home, "blood-pg-docs")) }
+}
+
+/// Opens `path` with the desktop's own program for it, and says whether it could be started.
+priv fn open_page(path: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let screen = !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() || !(std.sys.Env.var("DISPLAY") ?? "").is_empty()
+    // `open` is what macOS calls it. On Linux another program has that name, so the order matters.
+    let program = std.sys.which("xdg-open", .BinaryOnly)
+    if program is .Some(_) && !screen { return false }
+    if program is .None { program = std.sys.which("open", .BinaryOnly) }
+    let .Some(found) = program else { return false }
+    let cmd = std.sys.command(found)
+    cmd.args = [path.clone()]
+    try {
+        // `detached`: the browser stays open when this program ends.
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        // A started program is a value that must not be forgotten: either wait for it or let it go. If letting
+        // go fails, it comes back inside the error, and then there is only waiting.
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(e) => {
+                let std.sys.IoDetachError { child, .. } = move e
+                let _ = std.sys.IoChild.wait(move child)?
+                true
+            },
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The whole command. `folder` is what the user named, or empty.
+pub fn show_manual(folder: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(shelf) = (if folder.is_empty() { usual_shelf() } else { Option.Some(folder.clone()) }) else {
+        std.sys.Stdio.eprintln("blood-pg: HOME is not set, so name a folder: blood-pg docs FOLDER")
+        return 1
+    }
+    try {
+        let first = write_book(shelf)?
+        std.sys.Stdio.eprintln("The tutorial is here: $first")
+        // Somebody who names a folder wants the files, perhaps for another computer.
+        if folder.is_empty() && !open_page(first) { std.sys.Stdio.eprintln("Open that file in a browser. (None could be started from here.)") }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blood-pg: cannot write to $shelf: $kind")
+            1
+        },
+    }
+}

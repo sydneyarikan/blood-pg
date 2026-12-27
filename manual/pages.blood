@@ -1,0 +1,956 @@
+/// The chapters of the tutorial. This file is made by `blood run blood_pg.main -- embed-docs`, so change the files in
+/// `docs/` and not this one.
+namespace blood_pg
+
+/// The name of each file, and its text.
+pub const CHAPTERS: [(str, str); 14] = [
+    ("README.md", r###"# The blood-pg tutorial
+
+`blood-pg` is a program for looking into databases, and it runs in your terminal. It finds the PostgreSQL and Redis databases in your Docker containers by itself, so most of the time there is nothing to set up.
+
+This tutorial starts from nothing. You make a small practice database, and by the end you will have browsed it, queried it, changed it, broken it and brought it back.
+
+## How to read it
+
+If you are new here, read the first three chapters in order. They take you from installing the program to your first query. After that, pick what you need.
+
+1. [Installing](installing.md)
+2. [First steps](first-steps.md): a practice database and your first query
+3. [Finding your databases](connections.md): containers, saved connections, colours
+4. [Looking around](looking-around.md): tables, rows, details, the map, searching everywhere
+5. [Writing queries](queries.md): suggestions, layout, history, blanks, tabs
+6. [Working with results](results.md): sorting, copying, charts, JSON, exporting
+7. [Changing data](changing-data.md): cells, rows, several changes at once, test data
+8. [Staying safe](safety.md): read-only, transactions, the question about `WHERE`
+9. [Snapshots and backups](snapshots.md): copy, restore, compare
+10. [Watching the server](server.md): plans, running queries, messages
+11. [Redis](redis.md)
+12. [All keys](keys.md)
+13. [When something goes wrong](problems.md)
+
+## Three keys to remember
+
+| Key | What it does |
+|---|---|
+| `F1` | shows all keys |
+| `Esc` | goes back, or closes what is open |
+| `Ctrl-Q` | quits |
+
+The bottom line of the screen always shows the keys that work right now. You never have to know them by heart.
+
+## Reading this without the internet
+
+The tutorial is part of the program. This command writes the pages into the folder `blood-pg-docs` in your home folder, and opens them in your browser:
+
+```sh
+blood-pg docs
+```
+"###),
+    ("installing.md", r###"# Installing
+
+You need Linux on a 64-bit Intel or AMD computer. To find databases in containers, `blood-pg` also needs the `docker` command and permission to use it. Everything else works without Docker.
+
+## Download it
+
+1. Open the [releases page](https://github.com/sydneyarikan/blood-pg/releases) and download the file for Linux, whose name ends in `linux-x64.tar.gz`.
+2. Unpack it, and put the program where your shell finds it:
+
+```sh
+tar xzf blood-pg-*-linux-x64.tar.gz
+mkdir -p ~/.local/bin
+mv blood-pg-*/blood-pg ~/.local/bin/
+```
+
+3. Check that it works:
+
+```sh
+blood-pg --version
+```
+
+If the shell says `command not found`, then `~/.local/bin` is not in your `PATH`. On many systems it is enough to log out and in again.
+
+The program is one single file, and this tutorial is inside it: `blood-pg docs` opens it. The same pages are in the folder `docs` of the download.
+
+## Or build it yourself
+
+`blood-pg` is written in [Blood](https://blood-lang.org). With Blood 0.0.24 installed:
+
+```sh
+git clone https://github.com/sydneyarikan/blood-pg.git
+cd blood-pg
+blood build blood_pg.main -o ./blood-pg
+```
+
+## Check Docker
+
+```sh
+docker ps
+```
+
+If this shows a table, even an empty one, all is well. If it says `permission denied`, your user may not use Docker yet. Docker's own guide explains [how to allow it](https://docs.docker.com/engine/install/linux-postinstall/).
+
+Next: [First steps](first-steps.md)
+"###),
+    ("first-steps.md", r###"# First steps
+
+In this chapter you make a small shop to practise on. It lives in a container of its own, so nothing you do can harm your real data.
+
+## Start a practice database
+
+Run this in your shell:
+
+```sh
+docker run -d --name learn-postgres \
+  -e POSTGRES_PASSWORD=learn -e POSTGRES_DB=shop \
+  -p 127.0.0.1:54410:5432 postgres:18-alpine
+```
+
+The first time, Docker has to download PostgreSQL, which takes a moment.
+
+## Open it
+
+Start the program:
+
+```sh
+blood-pg
+```
+
+You see a list of databases, and `learn-postgres` is one of them:
+
+```text
+ Connections
+    learn-postgres     postgres@127.0.0.1:54410/shop     ● running
+```
+
+Select it with `↑` and `↓`, and press `Enter`. You did not have to type a password: `blood-pg` read it from the container.
+
+## The screen
+
+```text
+╭─────────────────╮╭──────────────────────────────────────╮
+│Tables           ││ SELECT …   (F5 or Ctrl-R runs it)    │
+│No tables        ││                                      │
+│                 ││             the editor               │
+│                 │╰──────────────────────────────────────╯
+│   the tables    │╭──────────────────────────────────────╮
+│                 ││ Results                              │
+│                 ││ Results appear here.                 │
+│                 ││             the results              │
+╰─────────────────╯╰──────────────────────────────────────╯
+ Connected. Write a query and press F5 or Ctrl-R, or pick a table.
+ F5 run  F6 run all  …                          F1 all keys
+```
+
+There are three parts, called *panes*: the tables on the left, the editor at the top, and the results below. `Tab` goes to the next one, and `Shift-Tab` to the one before. The pane in use has a brighter border. You can also click into a pane.
+
+The two lines at the bottom tell you what just happened, and which keys work right now.
+
+## Fill it
+
+Copy this SQL, and paste it into the editor. In most terminals you paste with `Ctrl-Shift-V`.
+
+```sql
+CREATE TABLE customers (
+  id    int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name  text NOT NULL,
+  email text UNIQUE,
+  city  text
+);
+CREATE TABLE products (
+  id    int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name  text NOT NULL,
+  price numeric(8,2) NOT NULL CHECK (price >= 0),
+  info  jsonb
+);
+CREATE TABLE orders (
+  id          int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id int NOT NULL REFERENCES customers,
+  product_id  int NOT NULL REFERENCES products,
+  quantity    int NOT NULL DEFAULT 1,
+  ordered_at  timestamp NOT NULL DEFAULT now()
+);
+INSERT INTO customers (name, email, city) VALUES
+  ('Ada', 'ada@example.com', 'London'),
+  ('Linus', 'linus@example.com', 'Helsinki'),
+  ('Grace', 'grace@example.com', 'New York'),
+  ('Alan', NULL, 'London');
+INSERT INTO products (name, price, info) VALUES
+  ('Coffee mug', 12.50, '{"color": "blue", "sizes": ["S", "L"]}'),
+  ('Notebook', 4.90, '{"pages": 120}'),
+  ('Lamp', 39.00, NULL);
+INSERT INTO orders (customer_id, product_id, quantity, ordered_at) VALUES
+  (1, 1, 2, '2026-01-05 09:30'), (1, 3, 1, '2026-02-11 14:00'),
+  (2, 2, 5, '2026-02-12 08:15'), (3, 1, 1, '2026-03-01 17:45'),
+  (4, 2, 3, '2026-03-02 10:20');
+```
+
+Press `F6`, which runs **everything** in the editor. The line at the bottom reports each statement, and three tables appear on the left:
+
+```text
+ CREATE TABLE, CREATE TABLE, CREATE TABLE, INSERT 0 4, INSERT 0 3, INSERT 0 5 · 10 ms
+```
+
+## Your first query
+
+Press `Ctrl-T` for a new, empty tab, and type:
+
+```sql
+select * from customers
+```
+
+While you type, suggestions appear. `Tab` accepts the marked one, and `Esc` closes them. Then press `F5`, which runs the statement at the cursor:
+
+```text
+ query                                        row 1/4 · column 1/4
+   id  name   email              city
+    1  Ada    ada@example.com    London
+    2  Linus  linus@example.com  Helsinki
+    3  Grace  grace@example.com  New York
+    4  Alan   NULL               London
+```
+
+Press `Tab` to go to the results, and move around with the arrow keys.
+
+## Stop for today
+
+`Ctrl-Q` quits. The practice database keeps running, and the next chapters use it. When you no longer need it, this removes it **with everything in it**:
+
+```sh
+docker rm -f -v learn-postgres
+```
+
+Next: [Finding your databases](connections.md)
+"###),
+    ("connections.md", r###"# Finding your databases
+
+`blood-pg` without anything behind it shows the list of connections. From inside a database, `F9` brings you back to it, and your tabs and results are still there when you return.
+
+## What is in the list
+
+- **Running containers** with PostgreSQL or Redis.
+- **Stopped containers.** `Enter` asks before it starts one.
+- **Services in compose files.** Your home folder is searched for projects with a `compose.yaml` or `docker-compose.yml` that use PostgreSQL or Redis, even if they were never started.
+- **Connections you saved yourself.**
+
+`r` searches again, for example after you have started another container.
+
+User, password and database name come from the container, or from the compose file and its `.env`. They stay in memory, and are not written to disk.
+
+## Keys in the list
+
+| Key | What it does |
+|---|---|
+| `Enter` | open |
+| `a` | add a connection by hand |
+| `s` | save a found one as your own connection |
+| `e` | change a saved one |
+| `d` | remove a saved one from the list; the database is not touched |
+| `w` | switch read-only on or off |
+| `o` | give it another colour |
+| `x`, `t` | stop or restart its container |
+| `b`, `c` | [snapshots and backups](snapshots.md), and comparing |
+
+## Add a connection by hand
+
+For a database that is not in Docker here, press `a`, fill in the form and press `Enter`. `Tab` goes from field to field, and `Space` changes the switches at the end.
+
+Instead of typing the password, you can name an `.env` file, and which variable in it holds the password. It is then read each time you connect. That is the better way, because a password in the form is stored as plain text in `~/.config/blood-pg/connections.json`. Only you can read that file.
+
+## Colours
+
+Press `o` on a connection to give it a colour. The top line then has that colour the whole time the database is open. Try it: make `learn-postgres` green, and later the database of your real shop red. You will never again wonder which one you are in.
+
+## Open one directly
+
+A name from the list works on the command line too, and so does an address:
+
+```sh
+blood-pg learn-postgres
+PGPASSWORD=learn blood-pg postgres://postgres@127.0.0.1:54410/shop
+```
+
+A password belongs in `PGPASSWORD` and not in the address, because other users of the computer can see the command line of a running program.
+
+Next: [Looking around](looking-around.md)
+"###),
+    ("looking-around.md", r###"# Looking around
+
+Open `learn-postgres`, and press `Shift-Tab` until the table list on the left is active.
+
+## Rows
+
+Select `orders` and press `Enter`:
+
+```text
+ public.orders                               row 1/5 · column 1/5
+   id  customer_id  product_id  quantity  ordered_at
+    1            1           1         2  2026-01-05 09:30:00
+    2            1           3         1  2026-02-11 14:00:00
+    3            2           2         5  2026-02-12 08:15:00
+```
+
+Large tables are no problem. Only the first rows are read, and more come as you scroll down.
+
+If there are many tables, press `/` in the list and type a part of the name. `Enter` keeps the filter, and `Esc` clears it.
+
+## Follow a foreign key
+
+Who is customer 1? Press `Tab` until you are in the results, go to a cell in the column `customer_id`, and press `f`:
+
+```text
+ public.customers                b goes back row 1/1 · column 1/4
+   id  name  email            city
+    1  Ada   ada@example.com  London
+```
+
+`b` goes back to the orders. You can follow keys from table to table like links on a web page, and go back the same way.
+
+`Enter` shows the selected row in full, one value per line. This is handy for wide tables. `Esc` closes it.
+
+## Everything about a table
+
+In the table list, press `d` on `orders`. You see its size, columns, indexes, constraints and triggers, and which other tables refer to it. At the end are `CREATE` statements that would make the table again.
+
+- `Enter` on a foreign key goes to the other table, and `b` goes back.
+- `c` copies the line, or on the statements at the end all of them.
+- `e` puts the statements into the editor. They do not run by themselves.
+
+## The map
+
+`F8` draws how the tables belong together:
+
+```text
+                      customer_id ╭───────────╮
+                    ╭────────────▶│ customers │
+       ╭──────────╮ │             ╰───────────╯
+       │ orders   │─┤
+       ╰──────────╯ │  product_id ╭───────────╮
+                    ╰────────────▶│ products  │
+                                  ╰───────────╯
+```
+
+The arrow keys choose a table, `Enter` puts it into the middle, and `b` goes back.
+
+## Search everywhere
+
+You know a value, but not where it is? Press `s` in the table list, and type `london`:
+
+```text
+ Search for “london”                                3 of 3 tables
+ public.customers.city          2 rows  London
+```
+
+`Enter` shows those rows. The search does not care about capitals, and finds the text anywhere in a value. With `=` in front, as in `=London`, only whole values count, written exactly like this.
+
+It reads every table completely. On a large database this can take a while and is work for the server. `Ctrl-C` stops it and keeps what it has found.
+
+Next: [Writing queries](queries.md)
+"###),
+    ("queries.md", r###"# Writing queries
+
+`F5` runs the statement in which the cursor is, and `F6` runs everything in the editor. `Ctrl-C` cancels a query that takes too long.
+
+## Suggestions
+
+They appear while you type, and know your tables, columns and functions:
+
+```text
+ select cu
+        customer_id      integer · orders
+        customers        table
+        current_user     → name
+```
+
+`Tab` accepts, `↓` and `↑` choose, and `Esc` closes them. `Ctrl-Space` asks for them.
+
+The best one comes after `JOIN … ON`. Type this, with a space at the end:
+
+```sql
+select * from orders o join customers c on
+```
+
+It offers the whole condition, `c.id = o.customer_id`, because it knows the foreign key.
+
+## Tidy up
+
+Type this in one line, just as it comes:
+
+```sql
+select c.name, count(*) as orders, sum(o.quantity * p.price) as total from orders o join customers c on c.id = o.customer_id join products p on p.id = o.product_id group by c.name order by total desc
+```
+
+Press `Ctrl-F`:
+
+```sql
+select
+  c.name,
+  count(*) as orders,
+  sum(o.quantity * p.price) as total
+from orders o
+join customers c on c.id = o.customer_id
+join products p on p.id = o.product_id
+group by c.name
+order by total desc
+```
+
+Only spaces and line breaks change. If the statement begins with a capital, as in `SELECT`, all keywords become capitals too. `Ctrl-Z` takes it back.
+
+Now press `F5`:
+
+```text
+ name   orders  total
+ Ada         2  64.00
+ Linus       1  24.50
+ Alan        1  14.70
+ Grace       1  12.50
+```
+
+## Go back to an older query
+
+`Ctrl-P` puts the query before into the editor, and `Ctrl-N` the one after. `F2` shows all of them, also from earlier days. Type a word to find the one you mean, and press `Enter`.
+
+## Keep a query, with blanks
+
+A query that you need often can have a name. Write this:
+
+```sql
+select * from customers where city = {{city}}
+```
+
+Press `Ctrl-S` and call it `customers in a city`. `F3` lists all kept queries. When you run this one, it asks for the city first. The value is inserted as a properly quoted text, so do not put quotes around the blank.
+
+## Tabs
+
+`Ctrl-T` opens a new tab with an editor and results of its own, `Ctrl-G` goes to the next one, and `Ctrl-X` closes it.
+
+Next: [Working with results](results.md)
+"###),
+    ("results.md", r###"# Working with results
+
+These keys work in the results pane. Run the query about totals from [the chapter before](queries.md), and press `Tab` to go there.
+
+## Sort and search
+
+`s` sorts by the selected column. Press it again to turn the order around, and a third time to have the old order back.
+
+`/` shows only the rows that contain a text. `Esc` shows all again.
+
+If not all rows have been read yet, the server does the sorting and searching. So you always get the right answer, not only one about the rows on your screen.
+
+## Copy
+
+Press `c`, and then a letter for what you want:
+
+| Letter | What is copied |
+|---|---|
+| `c` | the cell |
+| `r` | the row, with tabs between the values |
+| `j` | the row as JSON |
+| `i` | the row as an `INSERT` statement |
+
+If pasting gives nothing, install `wl-clipboard` or `xclip`. Not every terminal lets a program use the clipboard directly.
+
+## Draw a chart
+
+Select the column `total` and press `p`:
+
+```text
+ total by name                                            4 rows
+ Ada   █████████████████████████████████████████████  64.00
+ Linus █████████████████▏                             24.50
+ Alan  ██████████▎                                    14.70
+ Grace ████████▊                                      12.50
+```
+
+`←` and `→` choose another column of numbers, and `p` changes between bars and a line.
+
+## Look into JSON
+
+Run `select name, info from products`, go to a value in the column `info`, and press `v`:
+
+```text
+ info
+ ▾ 2 fields
+     color: blue
+   ▾ sizes: 2 items
+       0: S
+       1: L
+```
+
+`←` folds a part, and `→` unfolds it.
+
+## Export to a file
+
+Press `x`. The end of the file name decides what kind of file it becomes, and `Tab` goes through the kinds: CSV, JSON, Excel and Markdown.
+
+```text
+ Export to CSV file: query.csv
+```
+
+All rows are written, also those you have not scrolled to yet.
+
+About Excel: numbers and dates are real numbers and dates there. Numbers with more than 15 digits become text, because Excel would change their last digits. An Excel sheet holds about a million rows, so for more than that use CSV.
+
+## Import a CSV file
+
+In the table list, press `i` on a table. The first line of the file must name the columns. If one line is wrong, nothing at all is added.
+
+Next: [Changing data](changing-data.md)
+"###),
+    ("changing-data.md", r###"# Changing data
+
+You can always write `UPDATE`, `INSERT` and `DELETE` yourself. But for small changes there is a quicker way, which shows you the exact SQL before anything happens.
+
+## Change one value
+
+1. Show the rows of `customers`: select it in the table list and press `Enter`.
+2. Press `Tab` until you are in the results, and go to the city of Ada.
+3. Press `e`, change `London` to `Paris`, and press `Enter`.
+
+Now you see what would run:
+
+```sql
+UPDATE "public"."customers"
+SET "city" = 'Paris'
+WHERE "id" = '1'
+  AND pg_catalog.format('%s', "city") = 'London'
+RETURNING *
+```
+
+`y` runs it, and `n` goes back to editing. The part with `'London'` is there on purpose: if somebody else has changed the city in the meantime, nothing happens, and you do not overwrite their work.
+
+In the field, `Ctrl-N` stands for `NULL`, and `Alt-Enter` begins a new line.
+
+`a` adds a row, and `d` deletes the selected one. Both also show you the SQL first.
+
+> This works for results that come straight from one table and contain its primary key.
+
+## Several changes, all or none
+
+Press `s` instead of `y`, and the change is only **collected**. Try it:
+
+1. Change the city of Grace to `Boston`, and press `s`.
+2. Go to Linus, press `d`, and then `s`.
+
+Collected values are yellow, and rows to be deleted are red. Nothing is saved yet. `w` shows the list:
+
+```text
+ Collected changes                      2 changes: all or none
+ change  customers, id 3 · city: New York → Boston
+ delete  customers, id 2
+```
+
+Press `y` to make them all:
+
+```text
+ Change 2 of 2 failed, so none was made. ERROR 23503: update or delete on table "customers"…
+ Key (id)=(2) is still referenced from table "orders".
+```
+
+Linus still has an order, so PostgreSQL refuses. And because one change failed, Grace stayed in New York as well. This is the point of collecting: you never end up with half of your changes.
+
+Press `w` again, select the deletion, and drop it with `d`. Now `y` works. `x` drops all of them.
+
+Collected changes exist only while the program runs. If you quit, it reminds you first.
+
+## Test data
+
+Select `customers` in the table list, press `g`, and type how many rows you want. An `INSERT` appears in the editor that makes them up, with names, e-mail addresses and so on that suit the columns. It also respects foreign keys. Look at it, change what you like, and run it with `F5`.
+
+Next: [Staying safe](safety.md)
+"###),
+    ("safety.md", r###"# Staying safe
+
+## The forgotten WHERE
+
+Type this into the editor, and press `F5`:
+
+```sql
+delete from orders
+```
+
+It does not run yet:
+
+```text
+ (y/n) No WHERE: this deletes ALL rows of orders. There is no undo. Run it?
+```
+
+Press `n`. The same happens for an `UPDATE` without `WHERE`.
+
+This is a net for a mistake that everybody makes once, and no more than that. `WHERE true` passes, and `TRUNCATE` and `DROP` do not ask.
+
+## Try something, and take it back
+
+Between `BEGIN` and `COMMIT`, nothing is final. Run these one after the other with `F5`:
+
+```sql
+begin;
+update products set price = price * 2 where id = 1;
+select * from products;
+rollback;
+```
+
+After `begin`, the top line says `IN TRANSACTION`. The `select` shows the new price, and after `rollback` it is the old one again. With `commit` instead, the change would stay.
+
+Do not leave a transaction open for long. Others may have to wait for you.
+
+## Read-only
+
+Press `w` on a connection in the list. The server then refuses every change, and the top line says `READ-ONLY`. For a database that you only want to look at, this is the best protection.
+
+It protects you from accidents, not from somebody who wants to get around it: a statement can switch it off again.
+
+Redis has no such thing. There, `blood-pg` itself asks the server about each command, and refuses those that are not known to only read.
+
+## Before something big
+
+Take a snapshot. It is one key, and the next chapter is about it.
+
+Next: [Snapshots and backups](snapshots.md)
+"###),
+    ("snapshots.md", r###"# Snapshots and backups
+
+|  | Snapshot | Backup |
+|---|---|---|
+| What it is | a copy on the same server | a file on your computer |
+| Good for | "I am about to try something" | keeping it, or moving it to another server |
+| If the server is lost | it is gone too | you still have it |
+
+Both are for PostgreSQL. Backups also need the database to be in a container, because the container's own `pg_dump` makes them.
+
+## Take a snapshot
+
+Go to the list with `F9`, select `learn-postgres`, and press `b`. Press `n`, and write what it is for:
+
+```text
+ Copies of learn-postgres
+ snapshot    2026-12-28 01:03:26    7745 kB  before the big change
+```
+
+## Break something
+
+Go back with `Esc`, open the database, and run:
+
+```sql
+alter table customers add column phone text;
+delete from orders where customer_id = 1;
+```
+
+## What has changed?
+
+`F9`, then `b` again. Select the snapshot and press `c`:
+
+```text
+ learn-postgres, compared with learn-postgres at 2026-12-28 01:03:26
+ 0 missing, 1 extra, 0 different
+ extra      column             public.customers.phone
+```
+
+This compares how the databases are built, and not their rows. That is why it does not mention the deleted orders.
+
+In the list of connections, `c` compares any two databases, such as the one you develop with and the one in production. `Enter` in the comparison opens the editor with SQL that makes one like the other. Nothing runs until you press `F6`.
+
+## Bring it back
+
+Select the snapshot and press `Enter`. It asks first, because a restore replaces **everything** in the database. Everybody who uses it is disconnected for a moment.
+
+The new contents are complete before the old ones go. So if it fails or you stop it with `Esc`, nothing has changed.
+
+Open the database again: the column is gone, and Ada's orders are back. `d` deletes a snapshot that you no longer need. Each one takes as much room on the server as the database itself.
+
+## Backups
+
+In the same place, `b` writes a backup file into `~/blood-pg-backups`, or wherever you say. `Enter` restores the selected one. `f` restores any other `.dump` file made with `pg_dump`, or a plain `.sql` file.
+
+Next: [Watching the server](server.md)
+"###),
+    ("server.md", r###"# Watching the server
+
+## Why is this query slow?
+
+Put the cursor into a query, and press `F4` instead of `F5`:
+
+```text
+ Plan                        ran in 0.40 ms · planned in 0.36 ms
+ step                                              own time
+ Sort                                               0.04 ms
+   └ Aggregate                                      0.04 ms
+     └ Hash Join                                    0.03 ms
+       └ Seq Scan on orders o                       0.01 ms
+```
+
+Each line is a step, and the time beside it is what this step alone took. Look for the biggest number. On a large table, a `Seq Scan` with a big number often means that an index is missing.
+
+A query that only reads really runs for this, and its rows are thrown away. Anything else is only estimated, so `F4` on an `UPDATE` changes nothing.
+
+## What is the server doing?
+
+`F7` shows it, new every two seconds:
+
+- `1`: all connections, what they run, and who blocks whom
+- `2`: locks
+- `3`: the size of each table, and how it is read
+
+`c` on a connection cancels its query, after asking you.
+
+## Messages
+
+PostgreSQL can pass messages between programs, with `LISTEN` and `NOTIFY`. Many job queues use them. Press `Ctrl-L`, and name the channels to listen to, for example `jobs`. Then press `n`, and send one yourself:
+
+```text
+ Send, as channel: text: jobs: hello from me
+```
+
+```text
+ Messages                                     listening to jobs
+ 22:03:35  jobs  hello from me
+```
+
+It goes on listening when you close the panel, and the top line counts what is new.
+
+PostgreSQL does not store messages. You only see those that are sent while you listen.
+
+Next: [Redis](redis.md)
+"###),
+    ("redis.md", r###"# Redis
+
+Redis is not a database of tables. It keeps values, and each has a name, the *key*. So its screen is different too: the keys are on the left, and the value of the selected one on the right.
+
+## A practice Redis
+
+```sh
+docker run -d --name learn-redis -p 127.0.0.1:54411:6379 redis:alpine
+docker exec learn-redis redis-cli set greeting hello
+docker exec learn-redis redis-cli hset user:1 name Ada city London
+docker exec learn-redis redis-cli zadd scores 310 Ada 275 Linus
+```
+
+Press `r` in the list of connections, and open `learn-redis`:
+
+```text
+ Keys                    3 of 3   user:1                    hash
+ greeting                string   field  value
+ scores                    zset   city   London
+ user:1                    hash   name   Ada
+```
+
+`Enter` goes to the value, and `Esc` back to the keys.
+
+## Find a key
+
+`/` searches. `user` finds it anywhere in a key, and `user:*` is a pattern in which `*` stands for anything.
+
+## Change a value
+
+Go to the city of `user:1`, and press `e`. The command that changes it appears in the bottom line, ready for you to edit:
+
+```text
+ This will run: HSET user:1 city London
+```
+
+`Enter` runs it. So you learn the commands along the way. `d` deletes the element, or on the left the whole key, and `t` sets how many seconds a key may live.
+
+## Any command
+
+`:` opens a line for commands. Try these:
+
+```text
+INCR visits
+ZRANGE scores 0 -1 WITHSCORES
+```
+
+`↑` brings back earlier ones. Commands that would delete everything, such as `FLUSHALL`, ask first.
+
+## Clean up
+
+```sh
+docker rm -f -v learn-redis
+```
+
+Next: [All keys](keys.md)
+"###),
+    ("keys.md", r###"# All keys
+
+These are the same lists that `F1` shows. The bottom line of the screen has those that work right now.
+
+## Anywhere
+
+| Key | What it does |
+|---|---|
+| F1 | this list |
+| F2 | search the queries you ran before |
+| F3 | queries you kept under a name |
+| F7 | what the server is doing: queries, locks and table sizes |
+| F8 | a map of the tables and their foreign keys |
+| F9 | the list of connections, to switch to another database |
+| Tab, Shift-Tab | next or previous pane |
+| Ctrl-T, Ctrl-G, Ctrl-X | new tab, next tab, close tab |
+| Ctrl-L | messages that programs send with NOTIFY |
+| Ctrl-C | cancel the running query |
+| Ctrl-Q | quit |
+| blood-pg docs | typed in the shell: a tutorial, in your browser |
+
+## Editor
+
+| Key | What it does |
+|---|---|
+| F5 or Ctrl-R | run the statement at the cursor |
+| F6 | run everything in the editor |
+| F4 | show the plan of the statement and where its time goes |
+| Tab | accept a suggestion |
+| Ctrl-Space | ask for suggestions |
+| Ctrl-F | format: lay out the SQL |
+| Ctrl-S | keep the query under a name; {{word}} is a blank to fill in |
+| Ctrl-P, Ctrl-N | older or newer query |
+| Ctrl-Z, Ctrl-Y | undo, redo |
+
+## Tables
+
+| Key | What it does |
+|---|---|
+| Enter | show the rows, or fold a schema |
+| d | everything about the table: indexes, constraints, triggers and more |
+| s | search all tables for a value |
+| i | import a CSV file |
+| a | add a row |
+| g | write an INSERT that makes test data |
+| / | filter the list |
+| r | read the list again |
+
+## Results
+
+| Key | What it does |
+|---|---|
+| Arrows | move; more rows are read as you reach the end |
+| Enter | the whole row |
+| f | follow the foreign key in this cell |
+| b | back to the result before |
+| s | sort by this column: up, down, not at all |
+| / | show only rows with some text; Esc shows all again |
+| c | copy the cell or the row |
+| e | change this cell |
+| a | add a row |
+| d | delete this row; on a row marked for deletion, keep it |
+| w | look at the collected changes, and make them all |
+| v | look into a JSON value |
+| p | draw a chart |
+| x | export to CSV, JSON, Excel or Markdown; Tab changes which |
+| s, before a change runs | collect it, to run it together with others |
+
+## In a chart
+
+| Key | What it does |
+|---|---|
+| Left, Right | another column of numbers |
+| p | bars or a line |
+
+## In a JSON value
+
+| Key | What it does |
+|---|---|
+| Left, Right, Enter | fold, unfold, either |
+| c | copy the value |
+
+## In the details of a table
+
+| Key | What it does |
+|---|---|
+| Enter, b | go to the table that a line names, and back |
+| e | put the CREATE statements into the editor |
+| o | show its rows |
+
+## In messages
+
+| Key | What it does |
+|---|---|
+| l | choose the channels to listen to; none to stop |
+| n | send a message |
+| x | clear the list |
+| c | copy the message |
+
+## On the server screen
+
+| Key | What it does |
+|---|---|
+| 1, 2, 3 or Tab | queries, locks, table sizes |
+| c | cancel the selected query |
+
+## On the map
+
+| Key | What it does |
+|---|---|
+| Arrows | choose a table |
+| Enter | put it in the middle |
+| b | back to the one before |
+| d | everything about it |
+| o | show its rows |
+| Esc or q | close, here and in every other panel |
+
+## In a Redis database
+
+| Key | What it does |
+|---|---|
+| : | type any Redis command; ↑ and ↓ bring back earlier ones |
+| / | search for keys: text, or a pattern with * and ? |
+| Tab | from the keys to the value, and back |
+| Enter | show one element in full |
+| Esc | back to the value |
+| e | change: puts the command in the line, for you to edit |
+| d | delete the key, or on the right the element |
+| t | how long the key lives |
+| c | copy the name or the value |
+| i | facts about the server |
+| r | read the keys again |
+| Ctrl-C | end a command that waits |
+| F9 | the list of connections |
+| Ctrl-Q | quit |
+
+Next: [When something goes wrong](problems.md)
+"###),
+    ("problems.md", r###"# When something goes wrong
+
+## My database is not in the list
+
+- Is it running? Look with `docker ps`.
+- Press `r` to search again.
+- Can your computer reach it? A container without a published port has no address outside of Docker. `docker ps` shows something like `127.0.0.1:5432->5432/tcp` if it has one. In a compose file, that is the part under `ports:`.
+- Hidden folders and those like `node_modules` are not searched for compose files.
+- Databases that do not run in Docker are never found. Add them with `a`.
+
+## It says that Docker needs permission
+
+Your user may not use Docker. See [Installing](installing.md).
+
+## The password is wrong
+
+PostgreSQL reads `POSTGRES_PASSWORD` only when it creates the database. If you have changed it in the compose file later, the old password still counts. Save the connection with `s`, and correct the password in the form.
+
+## Copying gives nothing
+
+Install `wl-clipboard` if your desktop uses Wayland, or `xclip` if it uses X11.
+
+## Selecting text with the mouse does not work
+
+`blood-pg` uses the mouse itself. Hold `Shift` while you drag, which works in most terminals.
+
+## `blood-pg docs` opens nothing
+
+The command always prints where the pages are, so you can open `index.html` there yourself. Over SSH there is no browser to open. You can then name a folder, and copy it to your own computer:
+
+```sh
+blood-pg docs ./pages
+```
+
+## A connection is called docs
+
+Then `blood-pg docs` shows this tutorial and not your database. Open it from the list.
+
+## A query hangs
+
+`Ctrl-C` cancels it. If it waits for somebody else, `F7` shows who, in the column `blocked by`.
+
+## It is something else
+
+Please [open an issue](https://github.com/sydneyarikan/blood-pg/issues), and say what you did and what you saw. Leave out passwords and real data.
+"###),
+]

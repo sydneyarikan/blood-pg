@@ -29,7 +29,7 @@
 namespace blood_pg
 
 // `const` is a value known when the program is built. `\n` in a text is a line break.
-priv const USAGE: str = "usage: blood-pg [NAME | postgres://USER@HOST:PORT/DATABASE | redis://HOST:PORT/NUMBER]\n\nWithout arguments it lists your saved connections and the PostgreSQL and Redis databases in Docker;\nNAME opens one of them directly. F9 goes back to the list.\nIf PGHOST, PGUSER or PGDATABASE is set, it connects there instead, also using PGPORT and PGSSLMODE.\nPGPASSWORD is used whenever a URL has no password.\n"
+priv const USAGE: str = "usage: blood-pg [NAME | postgres://USER@HOST:PORT/DATABASE | redis://HOST:PORT/NUMBER]\n       blood-pg docs [FOLDER]    a tutorial, in your browser\n       blood-pg --version\n\nWithout arguments it lists your saved connections and the PostgreSQL and Redis databases in Docker;\nNAME opens one of them directly. F9 goes back to the list.\nIf PGHOST, PGUSER or PGDATABASE is set, it connects there instead, also using PGPORT and PGSSLMODE.\nPGPASSWORD is used whenever a URL has no password.\n"
 
 /// Where to connect: `url` when there is one, else the usual `PG*` variables.
 pub fn read_config(url: str) -> pg.Config needs { std.sys.Env } fails { pg.Error } {
@@ -589,6 +589,13 @@ priv fn begin(target: str, from_env: bool) -> u8
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let args = std.os.args()
+        if args.len() >= 1 && args.len() <= 2 && args[0] == "docs" { return show_manual(if args.len() == 2 { args[1].clone() } else { "" }) }
+        // For developers, see `manual/embed.blood`.
+        if args.len() == 1 && args[0] == "embed-docs" { return embed_manual() }
+        if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("blood-pg $VERSION\n").view_of())
+            return 0
+        }
         if args.len() > 1 || (args.len() == 1 && args[0].starts_with("-")) {
             let help = args.len() == 1 && (args[0] == "-h" || args[0] == "--help")
             std.sys.Stdio.eprintln(USAGE)

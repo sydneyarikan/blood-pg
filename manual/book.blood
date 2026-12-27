@@ -1,0 +1,106 @@
+/// The tutorial as web pages.
+///
+/// The chapters are Markdown files in `docs/`, so that they can be read on GitHub as well. A program that
+/// somebody downloads is a single file and has no such folder beside it. So the texts are also inside the
+/// program, in `pages.blood`, and become web pages only when somebody asks for them with `blood-pg docs`.
+///
+/// After changing a chapter, bring `pages.blood` up to date:
+///
+///     blood run blood_pg.main -- embed-docs
+///
+/// This file turns the texts into pages, `embed.blood` makes `pages.blood`, and `shelf.blood` writes the
+/// pages to disk and opens the browser.
+namespace blood_pg
+
+/// A file to write: its name and what is in it.
+pub struct WebFile { pub name: str, pub text: str }
+
+/// The first line of a chapter without the `# ` in front.
+pub fn chapter_title(text: str) -> str {
+    let first = text.lines()[0].clone()
+    if first.starts_with("# ") { first[2..].clone() } else { first }
+}
+
+/// `first-steps.md` becomes `first-steps.html`. The contents are in `README.md`, because GitHub shows that
+/// first. A browser expects `index.html`.
+pub fn page_name(file: str) -> str { if file == "README.md" { "index.html" } else { file.replace(".md", ".html") } }
+
+/// `text` for a place between two tags.
+priv fn web_text(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// All files of the book.
+pub fn book() -> Vec<WebFile> {
+    let out: Vec<WebFile> = [WebFile { name: "book.css", text: BOOK_CSS }, WebFile { name: "book.js", text: BOOK_JS }, WebFile { name: "search.js", text: search_words() }]
+    for i in 0..CHAPTERS.len() { out.push(WebFile { name: page_name(CHAPTERS[i].0), text: web_page(i) }) }
+    out
+}
+
+/// One chapter as a whole page, with the list of chapters beside it.
+// `md.to_html` comes from Blood's own Markdown package.
+priv fn web_page(at: u64) -> str {
+    let title = chapter_title(CHAPTERS[at].1)
+    let list = ""
+    for i in 0..CHAPTERS.len() {
+        let number = if i == 0 { "" } else { "<b>$i.</b> " }
+        list.push("<li><a href=\"${page_name(CHAPTERS[i].0)}\"${if i == at { " aria-current=\"page\"" } else { "" }}>$number${web_text(if i == 0 { "Start" } else { chapter_title(CHAPTERS[i].1) })}</a></li>")
+    }
+    let around = ""
+    if at > 0 { around.push("<a rel=\"prev\" href=\"${page_name(CHAPTERS[at - 1].0)}\">← ${web_text(chapter_title(CHAPTERS[at - 1].1))}</a>") }
+    if at + 1 < CHAPTERS.len() { around.push("<a rel=\"next\" href=\"${page_name(CHAPTERS[at + 1].0)}\">${web_text(chapter_title(CHAPTERS[at + 1].1))} →</a>") }
+    // The links in the texts lead to the Markdown files, which is right on GitHub.
+    let text = CHAPTERS[at].1.clone()
+    // The last line says what comes next. Here, the links at the bottom do that already.
+    let last = text.trim().lines()
+    if last[last.len() - 1].starts_with("Next: [") { text = text[..std.text.rfind(text, "Next: [") ?? text.len()].clone() }
+    let body = md.to_html(text).replace("href=\"README.md", "href=\"index.html").replace(".md\"", ".html\"").replace(".md#", ".html#")
+    // `"""` begins a text of several lines.
+    """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${web_text(title)} · blood-pg</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body>
+<a class="skip" href="#text">Skip to the text</a>
+<nav aria-label="Chapters">
+<p class="name">blood-pg <small>$VERSION</small></p>
+<input id="search" type="search" placeholder="Search  ( / )" aria-label="Search the tutorial" autocomplete="off">
+<ol id="found" hidden></ol>
+<ol id="chapters">$list</ol>
+</nav>
+<main id="text">
+$body
+<footer>$around</footer>
+</main>
+<script src="search.js"></script>
+<script src="book.js"></script>
+</body>
+</html>
+"""
+}
+
+/// The words of a chapter without the signs that only shape it.
+priv fn plain_words(text: str) -> str {
+    text.replace("```text\n", "").replace("```sql\n", "").replace("```sh\n", "").replace("|---", "")
+        .replace("`", "").replace("**", "").replace("## ", "").replace("|", " ").replace("\n", " ").replace("  ", " ").replace("  ", " ")
+}
+
+/// All words of the book, as a list for `book.js` to search in.
+// A page that is opened from disk may not load other files as data, but it may load scripts. So this is one.
+priv fn search_words() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("const PAGES = [")
+    for (file, text) in CHAPTERS {
+        out.push_str("\n[")
+        for part in [page_name(file), chapter_title(text), plain_words(text)] {
+            std.json.push_str(mut out, part)
+            out.push_str(",")
+        }
+        out.push_str("],")
+    }
+    out.push_str("\n];\n")
+    out.to_str() ?? ""
+}

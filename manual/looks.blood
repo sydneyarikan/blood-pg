@@ -1,0 +1,102 @@
+/// How the pages of the tutorial look (CSS), and the little they can do by themselves (JavaScript).
+///
+/// Nothing is loaded from the internet, so the pages work offline. These are raw texts, from `r##"` to `"##`,
+/// in which quotes, dollars and backslashes stand for themselves.
+namespace blood_pg
+
+priv const BOOK_CSS: str = r##":root {
+  color-scheme: light dark;
+  --back: light-dark(#fdfcfb, #17181c);
+  --side: light-dark(#f3f0ed, #1f2127);
+  --text: light-dark(#26262b, #d9d9de);
+  --soft: light-dark(#63636e, #9a9aa6);
+  --line: light-dark(#ddd8d3, #33363f);
+  --code: light-dark(#f1eeea, #22252c);
+  --red: light-dark(#a3221c, #ff8f85);
+}
+* { box-sizing: border-box; }
+body { margin: 0; display: grid; grid-template-columns: 17rem minmax(0, 1fr); background: var(--back); color: var(--text); font: 1.05rem/1.65 system-ui, sans-serif; }
+a { color: var(--red); }
+nav { position: sticky; top: 0; height: 100vh; overflow-y: auto; padding: 1.5rem 1.25rem; background: var(--side); border-right: 1px solid var(--line); font-size: .95rem; }
+nav .name { margin: 0 0 1rem; font-weight: 700; font-size: 1.2rem; }
+nav small { font-weight: 400; color: var(--soft); }
+nav ol { list-style: none; margin: 1rem 0; padding: 0; }
+nav li a { display: block; padding: .3rem .6rem .3rem 2.2rem; text-indent: -1.6rem; border-radius: .4rem; color: inherit; text-decoration: none; }
+nav li a:hover { background: var(--line); }
+nav li a[aria-current] { background: var(--red); color: var(--back); }
+nav b { display: inline-block; min-width: 1.6rem; text-indent: 0; font-weight: 400; opacity: .7; }
+#found small { display: block; text-indent: 0; line-height: 1.4; }
+#search { width: 100%; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--back); color: inherit; font: inherit; }
+main { width: 100%; max-width: 50rem; margin: 0 auto; padding: 2.5rem 2rem 4rem; }
+h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 1.5rem; }
+h2 { font-size: 1.4rem; margin: 2.5rem 0 .75rem; padding-top: .5rem; border-top: 1px solid var(--line); }
+code { font: .92em/1.5 ui-monospace, "DejaVu Sans Mono", "Cascadia Mono", Menlo, Consolas, monospace; }
+:not(pre) > code { padding: .1em .35em; border-radius: .3rem; background: var(--code); }
+.block { position: relative; }
+pre { margin: 1.25rem 0; padding: 1rem; overflow-x: auto; border: 1px solid var(--line); border-radius: .5rem; background: var(--code); line-height: 1.35; }
+pre:has(.language-text) { line-height: 1.17; }
+.copy { position: absolute; top: .5rem; right: .5rem; padding: .2rem .6rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--back); color: var(--soft); font: .8rem system-ui, sans-serif; cursor: pointer; }
+table { width: 100%; margin: 1.25rem 0; border-collapse: collapse; }
+th, td { padding: .5rem .75rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+blockquote { margin: 1.25rem 0; padding: .1rem 1.25rem; border-left: 4px solid var(--red); background: var(--side); }
+footer { display: flex; justify-content: space-between; gap: 1rem; margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--line); }
+footer [rel=next] { margin-left: auto; text-align: right; }
+.skip { position: absolute; left: -99rem; }
+.skip:focus { left: 1rem; top: 1rem; z-index: 1; padding: .5rem; background: var(--back); }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+@media (max-width: 55rem) {
+  body { display: block; }
+  nav { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  main { padding: 1.5rem 1.1rem 3rem; }
+}
+@media print { nav, footer, .copy { display: none; } body { display: block; } }
+"##
+
+priv const BOOK_JS: str = r##"// A button on each block that is meant to be copied. The pictures of the screen are not.
+for (const pre of document.querySelectorAll("pre")) {
+  const code = pre.querySelector("code");
+  if (!code || !/language-(sh|sql)/.test(code.className) || !navigator.clipboard) continue;
+  const box = document.createElement("div");
+  box.className = "block";
+  pre.replaceWith(box);
+  const button = document.createElement("button");
+  button.className = "copy";
+  button.textContent = "Copy";
+  button.onclick = async () => {
+    try { await navigator.clipboard.writeText(code.textContent); button.textContent = "Copied"; }
+    catch { button.textContent = "Select it and press Ctrl-C"; }
+    setTimeout(() => { button.textContent = "Copy"; }, 2000);
+  };
+  box.append(pre, button);
+}
+
+// The search. PAGES comes from search.js: the file, the title and all words of each chapter.
+const search = document.getElementById("search");
+const found = document.getElementById("found");
+const chapters = document.getElementById("chapters");
+search.addEventListener("input", () => {
+  const word = search.value.trim();
+  found.replaceChildren();
+  found.hidden = !word;
+  chapters.hidden = !!word;
+  if (!word) return;
+  const hits = PAGES.map(([file, title, text]) => ({ file, title, text, at: text.toLowerCase().indexOf(word.toLowerCase()) })).filter((p) => p.at >= 0);
+  for (const { file, title, text, at } of hits) {
+    const link = document.createElement("a");
+    // The browser jumps to the word and marks it.
+    link.href = file + "#:~:text=" + encodeURIComponent(text.substr(at, word.length)).replace(/-/g, "%2D");
+    link.append(title);
+    const near = document.createElement("small");
+    near.textContent = "…" + text.slice(Math.max(0, at - 30), at + word.length + 50) + "…";
+    link.append(near);
+    const line = document.createElement("li");
+    line.append(link);
+    found.append(line);
+  }
+  if (!hits.length) found.append("Nothing found");
+});
+addEventListener("keydown", (e) => {
+  if (e.key === "/" && document.activeElement !== search && !e.ctrlKey && !e.metaKey) { e.preventDefault(); search.focus(); }
+  if (e.key === "Escape" && document.activeElement === search) { search.value = ""; search.dispatchEvent(new Event("input")); search.blur(); }
+});
+"##

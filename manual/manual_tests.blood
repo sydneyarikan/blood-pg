@@ -1,0 +1,36 @@
+/// Tests for the tutorial.
+namespace blood_pg
+
+test "the chapters in the program are those in docs" {
+    provide { std.sys.Host } {
+        // If this fails, run `blood run blood_pg.main -- embed-docs`.
+        let now = read_chapters()?
+        assert now.len() == CHAPTERS.len()
+        for i in 0..now.len() { assert now[i].0 == CHAPTERS[i].0 && now[i].1 == CHAPTERS[i].1 }
+    }
+    for (file, text) in CHAPTERS { if file == "keys.md" { assert text == keys_page() } }
+}
+
+test "each page has its chapter, and every link leads somewhere" {
+    let files = book()
+    let names: Vec<str> = []
+    for f in files { names.push(f.name.clone()) }
+    assert names.contains("index.html") && names.contains("first-steps.html") && names.contains("book.css")
+    for f in files {
+        if !f.name.ends_with(".html") { continue }
+        assert f.text.contains("<h1") && f.text.contains("aria-current") && !f.text.contains(".md\"")
+        // Each link up to the next quote. Those with a protocol lead out of the book.
+        for part in f.text.split("href=\"") {
+            let link = part[..part.find("\"") ?? 0].clone()
+            if part.starts_with("<!doctype") || link.contains("://") || link.starts_with("#") { continue }
+            assert names.contains(link)
+        }
+    }
+}
+
+test "the book is written into a folder" {
+    provide { std.sys.MemFs } {
+        assert write_book("/home/me/pages")? == "/home/me/pages/index.html"
+        assert std.sys.Fs.read_text("/home/me/pages/redis.html")?.contains("<title>Redis · blood-pg</title>")
+    }
+}

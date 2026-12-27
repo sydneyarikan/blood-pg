@@ -343,13 +343,18 @@ priv fn line_key(mut r: RedisApp, ask: RedisAsk, ev: terminal.Event) -> tui.Acti
     .Redraw
 }
 
+/// All keys. The tutorial shows this list too.
+pub const REDIS_HELP: [(str, str); 14] = [
+    (":", "type any Redis command; ↑ and ↓ bring back earlier ones"), ("/", "search for keys: text, or a pattern with * and ?"), ("Tab", "from the keys to the value, and back"),
+    ("Enter", "show one element in full"), ("Esc", "back to the value"), ("e", "change: puts the command in the line, for you to edit"),
+    ("d", "delete the key, or on the right the element"), ("t", "how long the key lives"), ("c", "copy the name or the value"), ("i", "facts about the server"),
+    ("r", "read the keys again"), ("Ctrl-C", "end a command that waits"), ("F9", "the list of connections"), ("Ctrl-Q", "quit"),
+]
+
 /// All keys, shown like the answer to a command.
 priv fn redis_help() -> Shown {
     let cells: Vec<Cell> = []
-    for (key, what) in [(":", "type any Redis command; ↑ and ↓ bring back earlier ones"), ("/", "search for keys: text, or a pattern with * and ?"), ("Tab", "from the keys to the value, and back"),
-        ("Enter", "show one element in full"), ("Esc", "back to the value"), ("e", "change: puts the command in the line, for you to edit"),
-        ("d", "delete the key, or on the right the element"), ("t", "how long the key lives"), ("c", "copy the name or the value"), ("i", "facts about the server"),
-        ("r", "read the keys again"), ("Ctrl-C", "end a command that waits"), ("F9", "the list of connections"), ("Ctrl-Q", "quit")] {
+    for (key, what) in REDIS_HELP {
         cells.push(Cell { name: key.clone(), text: what.clone(), id: [], raw: [] })
     }
     Shown { title: "Keys", names: "press", texts: "to", cells }
