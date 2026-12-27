@@ -1,8 +1,12 @@
 /// Puts text on the clipboard.
+///
+/// Linux has no single clipboard. Which program reaches it depends on the desktop, so this tries what
+/// is installed. The last resort is a code that asks the terminal itself, which also works over SSH.
 namespace blood_pg
 
 /// Gives `text` to `program`, which takes it from its input.
 priv fn hand_over(program: str, args: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    // The program is started directly, without a shell, so nothing in `args` can become a command.
     let cmd = std.sys.command(program)
     for arg in args { cmd.args.push(arg.clone()) }
     try {

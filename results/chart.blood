@@ -1,4 +1,7 @@
 /// Draws a result as bars or as a line.
+///
+/// Nothing is drawn on the screen here. The functions fill a [[Paint]], a grid of characters, which
+/// `draw_paint` then shows. That way the tests can look at a chart without a terminal.
 namespace blood_pg
 
 /// A number on a chart, with what it is called. `None` is an empty value.
@@ -27,6 +30,7 @@ pub fn points(g: Grid, value: u64) -> Vec<Point> {
         let text = g.rows[r][value].clone() ?? "NULL"
         let number: Option<f64> = try std.num.parse_f64(text)
         // Infinity and NaN have no place on a scale.
+        // For any normal number `x - x` is 0. For infinity and NaN it is not.
         if number is .Some(x) { if x - x != 0.0 { number = .None } }
         out.push(Point { label: g.rows[r][label].clone() ?? "NULL", value: number, text })
     }
@@ -42,6 +46,7 @@ priv fn range_of(all: Vec<Point>) -> Option<(f64, f64)> {
     out
 }
 
+// These characters fill one to seven eighths of a cell, so a bar can end between two cells.
 priv const EIGHTHS: [u32; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
 
 /// Bars from point `first` on, one per row. Values below zero are drawn in another colour.
@@ -82,6 +87,8 @@ pub fn draw_bars(all: Vec<Point>, first: u64, cols: u64, rows: u64) -> Paint {
 }
 
 /// The bit of each dot in a braille character, row by row.
+// A braille character has eight dots, two across and four down, so each cell can show eight points.
+// Each dot has a number, and adding up the numbers of the dots gives the character.
 priv const DOTS: [u8; 8] = [1, 8, 2, 16, 4, 32, 64, 128]
 
 /// A line through all points, from left to right, drawn with dots two to a cell across and four down.
@@ -119,6 +126,7 @@ pub fn draw_line(all: Vec<Point>, cols: u64, rows: u64) -> Paint {
             let py = if y >= from_y { from_y + down * s / steps } else { from_y - down * s / steps }
             let bit = DOTS[py % 4 * 2 + px % 2]
             let at = py / 4 * (cols - side) + px / 2
+            // `|` between numbers switches this dot on and leaves the others in the cell as they are.
             dots[at] = dots[at] | bit
         }
         before = .Some((x, y))

@@ -6,12 +6,15 @@ priv const KEPT: u64 = 1000
 /// Longer queries, such as pasted dumps, are not kept.
 priv const LONGEST: u64 = 100_000
 
+// `std.Json` lets the compiler write the code that turns this struct into JSON and back.
 @derive(std.Json, Eq)
 pub struct Past { pub place: str, pub sql: str }
 
 @derive(std.Json)
 priv struct HistoryFile { queries: Vec<Past> }
 
+// `XDG_STATE_HOME` is the usual place on Linux for things like a history. Without it, the default
+// `~/.local/state` is used.
 /// Where the history is kept, or `None` without a home folder.
 pub fn history_path() -> Option<str> needs { std.sys.Env } {
     let base = std.sys.Env.var("XDG_STATE_HOME") ?? ""
@@ -55,8 +58,11 @@ pub fn may_keep(sql: str) -> bool { sql.len() <= LONGEST && !sql.lower().contain
 pub fn store_history(path: str, place: str, sql: str) -> Option<str> needs { std.sys.Fs } {
     if !may_keep(sql) { return .None }
     let all: Vec<Past> = match read_history(path) { .Ok(all) => all.clone(), .Err(why) => return .Some(why.clone()) }
+    // `retain` keeps the entries for which the block says `true`. So an older copy of the same query
+    // goes, and the new one is added at the end.
     all.retain { past => past.place != place || past.sql != sql }
     all.push(Past { place: place.clone(), sql: sql.clone() })
+    // `slice(a, b)` is the part from `a` up to `b`: here the last 1000.
     if all.len() > KEPT { all = all.slice(all.len() - KEPT, all.len()) }
     try {
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?

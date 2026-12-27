@@ -1,6 +1,11 @@
 /// Saved connections: how they are stored, and how one becomes a connection.
+///
+/// A connection can hold a password. It is better to name an `.env` file in `env_file`, which is
+/// then read each time, so that the password is stored in one place only.
 namespace blood_pg
 
+// `std.Json` lets the compiler write the code that turns this struct into JSON and back. Fields with
+// a default may be missing in the file, so older files still work after a field is added.
 @derive(std.Json, Eq)
 pub struct Saved {
     pub name: str
@@ -30,6 +35,8 @@ pub fn env_value(text: str, name: str) -> Option<str> {
     for raw in text.lines() {
         let line = raw.trim()
         if line.starts_with("export ") { line = line[7..].clone().trim() }
+        // `find` fails when there is no `=`. `(try ...).ok()` makes that a `.None`, and such lines are
+        // skipped.
         let Option.Some(eq) = (try line.find("=")).ok() else { continue }
         if line[..eq].clone().trim() != name { continue }
         let value = line[eq + 1..].clone().trim()
@@ -63,9 +70,11 @@ pub fn saved_path() -> Option<str> needs { std.sys.Env } {
 }
 
 /// Reads the saved connections, or says why it cannot. A missing file means there are none yet.
+// The result is either the list or a sentence for the user, and the caller has to look which it is.
 pub fn load_saved(path: str) -> Result<Vec<Saved>, str> needs { std.sys.Fs } {
     try {
         if !std.sys.Fs.exists(path)? { return .Ok([]) }
+        // Two things can fail on this line, and `?` after each passes the failure to `catch` below.
         let file = std.json.decode<SavedFile>(std.sys.Fs.read_text(path)?)?
         .Ok(file.connections.clone())
     } catch {
@@ -77,6 +86,7 @@ pub fn load_saved(path: str) -> Result<Vec<Saved>, str> needs { std.sys.Fs } {
 
 /// Replaces the saved connections, and says what went wrong if it fails. The file may hold
 /// passwords, so a new one is readable only by its owner.
+// `Option<str>` as a result means here: `.None` if all went well, else what went wrong.
 pub fn store_saved(path: str, list: Vec<Saved>) -> Option<str> needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?

@@ -1,10 +1,18 @@
 /// What the screen remembers and how it reacts. Nothing here touches the network: work for the
 /// database is left in `jobs` and `cancel`, and `main` passes it on.
+///
+/// Two functions let the outside in: [[on_event]] takes a key press, mouse event or pasted text, and
+/// [[update]] takes a message from a background task. Both change `App` and return whether to draw
+/// again (`.Redraw`), do nothing (`.None`) or close the screen (`.Quit`).
+///
+/// The functions are all small steps of the form "if this key, then change that". A good way to read
+/// the file is to pick a key, find it in `on_event` near the end, and follow it from there.
 namespace blood_pg
 
 @derive(Copy, Eq, Show)
 pub enum Pane { Tables, Editor, Results }
 
+// The number in each case is a place in `App.relations`, so the list never copies the tables.
 /// One line of the table list.
 @derive(Copy)
 pub enum SideRow {
@@ -14,6 +22,7 @@ pub enum SideRow {
 }
 
 /// An editor with its results. The one in use lives in [[App]] itself.
+// Every field has a default after `=`, so `Tab {}` is a complete empty tab.
 pub struct Tab {
     pub editor: tui.TextInputState = tui.TextInputState.multiline()
     pub editor_left: u64 = 0
@@ -39,6 +48,8 @@ pub struct Pending {
     pub column: u64 = 0
 }
 
+// All the memory of the screen. It looks like a lot, but each part of it belongs to one feature, and
+// the comments say which.
 pub struct App {
     /// Which server and database this is, for the history.
     pub address: str = ""
@@ -156,6 +167,7 @@ pub struct App {
 
 priv const WIDEST: u64 = 40
 
+// `mut a: App` lets the function change the screen's state, and each call shows it: `say(mut a, ...)`.
 pub fn say(mut a: App, note: str, failed: bool) {
     a.note = note.clone()
     a.failed = failed
@@ -163,6 +175,7 @@ pub fn say(mut a: App, note: str, failed: bool) {
 
 /// A value on one line, short enough to draw quickly.
 pub fn one_line(value: str) -> str {
+    // A character can take several bytes. This steps back to the start of one, so none is cut in half.
     let end = value.floor_char_boundary(std.num.min(value.len(), 400))
     let head = value[..end].clone()
     head.replace("\r\n", "⏎").replace("\n", "⏎").replace("\t", " ")
@@ -173,6 +186,7 @@ pub fn duration(ns: u64) -> str {
     if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms % 1000 / 100} s" }
 }
 
+// Width is counted in cells of the terminal, and a Chinese character or an emoji takes two of them.
 priv fn column_widths(columns: Vec<Column>, rows: Vec<Vec<Option<str>>>) -> Vec<u16> {
     let out: Vec<u16> = []
     for c in 0..columns.len() {
@@ -202,6 +216,7 @@ pub fn refresh_side(mut a: App) {
         }
         if !needle.is_empty() || !a.folded.contains(r.schema) { side.push(.Table(i)) }
     }
+    // `side` was only built to end up here, so it is handed over instead of copied.
     a.side = move side
     a.side_table.clamp(a.side.len(), a.side_rows)
 }
@@ -223,6 +238,8 @@ priv fn cut_grids(mut a: App) {
     }
 }
 
+// Nothing is run here. The job goes into `a.jobs`, and `pass_on` in `main.blood` sends it off once the
+// key has been dealt with.
 priv fn start(mut a: App, move job: Job) {
     if job is .Run { .. } | .Change { .. } | .Import { .. } | .Plan { .. } { cut_grids(mut a) }
     a.job_tab = a.tab
@@ -232,6 +249,7 @@ priv fn start(mut a: App, move job: Job) {
 }
 
 /// Whether nothing else is running; if something is, it says so.
+// Many functions begin with `if !free(mut a) { return }`: leave quietly if a query is running.
 priv fn free(mut a: App) -> bool {
     if a.busy || a.cancelling {
         say(mut a, "A query is already running. Ctrl-C cancels it.", true)
@@ -241,6 +259,7 @@ priv fn free(mut a: App) -> bool {
 }
 
 /// Starts a query, unless one is still running.
+// `lead: str = ""` is a default, so callers may leave that argument out.
 priv fn run_query(mut a: App, sql: str, title: str, lead: str = "") {
     if !free(mut a) { return }
     a.pending = Pending { base: pageable(sql) ?? "" }
@@ -270,6 +289,7 @@ priv fn rearrange(mut a: App, sort: Option<(u64, bool)>, find: str) {
 priv fn sort_grid(mut a: App) {
     if a.grid.columns.is_empty() { return }
     let c = a.grid.column
+    // An `Option` of a tuple: either no sorting, or the column and whether it goes down.
     let next: Option<(u64, bool)> = match a.grid.sort {
         .Some((column, down)) => if column != c { .Some((c, false)) } else if down { .None } else { .Some((c, true)) },
         .None => .Some((c, false)),
@@ -294,6 +314,7 @@ priv fn go_back(mut a: App) {
         say(mut a, "This is the first result.", false)
         return
     }
+    // `pop` takes the last entry off, and fails on an empty list, which `.ok()` turns into `.None`.
     let .Some(last) = (try a.trail.pop()).ok() else { return }
     a.grid = last
     a.record = false
@@ -301,6 +322,9 @@ priv fn go_back(mut a: App) {
     say(mut a, "Back at $title", false)
 }
 
+// The tab in use lives in `App` itself, so that everything else can simply write `a.editor`. Changing
+// tabs swaps its parts with those kept in `a.tabs`. `replace` moves them, so even a result with many
+// rows is not copied.
 /// Puts tab `to` in use and the current one away.
 pub fn visit(mut a: App, to: u64) {
     if to == a.tab || to >= a.tabs.len() { return }
@@ -311,6 +335,7 @@ pub fn visit(mut a: App, to: u64) {
     }
     a.tabs[a.tab] = move old
     let next = std.mem.replace(mut a.tabs[to], Tab {})
+    // This takes a struct apart into variables with the same names as its fields.
     let Tab { editor, editor_left, editor_top, grid, trail, record, record_top, recalled, draft } = move next
     a.editor = move editor
     a.editor_left = editor_left
@@ -402,6 +427,8 @@ priv fn launch(mut a: App, sql: str, lead: str, how: How) {
 }
 
 /// Reads the next page when the selection gets close to the last row we have.
+// This is what makes long tables scroll without an end: the next 500 rows are fetched just before
+// they are needed.
 priv fn read_ahead(mut a: App) {
     if a.grid.more && !a.busy && !a.cancelling && a.grid.table.selected + a.grid_rows >= a.grid.rows.len() {
         start(mut a, .More)
@@ -410,6 +437,7 @@ priv fn read_ahead(mut a: App) {
 
 /// Puts `sql` at the end of the history, once.
 priv fn remember(mut a: App, sql: str) {
+    // `retain` keeps the entries for which the block says `true`, here all but this same query.
     a.history.retain { old => old != sql }
     a.history.push(sql.clone())
     a.unsaved.push(sql.clone())
@@ -461,6 +489,8 @@ priv fn take_past(mut a: App, row: u64) {
 }
 
 /// `text` after a key that edits one line, or `None` when the key does something else.
+// `code` is the number of the key, which for letters is the letter itself. `mods` holds one bit each for
+// Ctrl, Alt and Shift, and `mods & MOD_CTRL` is not 0 when Ctrl is held.
 priv fn edit_line(text: str, code: u32, mods: u8) -> Option<str> {
     let out = text.clone()
     if code == terminal.KEY_BACKSPACE {
@@ -475,6 +505,8 @@ priv fn edit_line(text: str, code: u32, mods: u8) -> Option<str> {
     .Some(out)
 }
 
+// Every `..._key` function begins like this. An event that is not a key does not fit the pattern, so
+// `else` leaves. Some terminals also tell when a key is let go, and that is ignored.
 priv fn past_key(mut a: App, ev: terminal.Event) -> tui.Action {
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
@@ -546,6 +578,8 @@ priv fn export_key(mut a: App, name: str, ev: terminal.Event) -> tui.Action {
 
 priv fn changes_tables(tag: str) -> bool { tag.contains("CREATE") || tag.contains("DROP") || tag.contains("ALTER") || tag.contains("ROLLBACK") || tag.contains("SELECT INTO") }
 
+// A query keeps running while the user looks at another tab. So this first goes to the tab that asked,
+// puts the result there, and goes back.
 pub fn update(mut a: App, move msg: Msg) -> tui.Action {
     // What a job brings belongs to the tab that asked for it.
     let home = a.tab
@@ -562,6 +596,8 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
 }
 
 priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
+    // One branch for each kind of message. Leave one out, and the program does not compile. That is
+    // how adding a new message shows you every place that has to know about it.
     match move msg {
         .Connected { pid, version } => {
             a.pid = pid
@@ -584,6 +620,7 @@ priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
                 let count = if more { "First ${rows.len()} rows, more below" } else if rows.len() == 1 { "1 row" } else { "${rows.len()} rows" }
                 say(mut a, "$count · ${duration(took_ns)}", false)
                 let widths = column_widths(columns, rows)
+                // `replace` puts in an empty value and returns the old one, which can then be moved elsewhere.
                 let p = std.mem.replace(mut a.pending, Pending {})
                 let old = std.mem.replace(mut a.grid, Grid { title, columns, widths, rows, more, base: p.base.clone(), sort: p.sort, find: p.find.clone(), by_server: p.by_server })
                 // The server has sorted and searched already.
@@ -882,6 +919,7 @@ priv fn record_key(mut a: App, ev: terminal.Event) -> tui.Action {
 pub const SUGGESTIONS: u64 = 8
 
 /// Looks up suggestions for the word at the caret.
+// `complete` lives in `completion.blood`. It only computes, so it can run on every key press.
 priv fn suggest(mut a: App, asked: bool) {
     a.completion = complete(a.catalog, a.editor.text(), a.editor.caret(), asked)
     a.completion_table = tui.kit.TableState {}
@@ -956,6 +994,8 @@ priv fn wheel(mut a: App, step: i64) -> tui.Action {
     .Redraw
 }
 
+// The order matters here: whatever is asked or opened on top gets the key first, and only then the
+// pane below. `return` ends the function as soon as someone has used the key.
 pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
     match ev {
         .Mouse { kind, .. } => {
@@ -966,6 +1006,7 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
             }
             return if kind == terminal.MOUSE_SCROLL_UP { wheel(mut a, -3) } else if kind == terminal.MOUSE_SCROLL_DOWN { wheel(mut a, 3) } else { .None }
         },
+        // A paste arrives as one event. `span` says where its bytes are in `raw`.
         .Paste { span } => {
             let from = span.off.to_u64()
             let text = std.text.from_utf8_slice(raw[from..from + span.len.to_u64()]) ?? ""
@@ -1042,6 +1083,7 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
     if a.filtering { return filter_key(mut a, ev) }
     if a.pane is .Editor && suggestion_key(mut a, ev) { return .Redraw }
     if hit(ev, terminal.KEY_TAB) {
+        // `match` gives a value here: the pane that comes next.
         a.pane = match a.pane { .Tables => .Editor, .Editor => .Results, .Results => .Tables }
         return .Redraw
     }

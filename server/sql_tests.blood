@@ -1,3 +1,7 @@
+/// Tests for finding out what can be read a page at a time.
+///
+/// A `test "..." { ... }` block runs with `blood test`, and fails when an `assert` in it is false. The
+/// name says what should be true. `==` compares whole values, also an `Option` with a text in it.
 namespace blood_pg
 
 test "single queries can be paged, without their semicolon" {

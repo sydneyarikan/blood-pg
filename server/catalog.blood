@@ -1,9 +1,15 @@
 /// Everything a database contains that can be named in a query, for completion.
+///
+/// [[CATALOG_SQL]] asks PostgreSQL for all of it in one go, and [[build_catalog]] turns the rows into
+/// the structs below. Completion, following foreign keys, the map and changing cells all use them,
+/// so none of these has to ask the server again.
 namespace blood_pg
 
 @derive(Copy, Eq, Show)
+// `Copy` lets small values like this be passed around freely, as numbers are.
 pub enum ObjectKind { Relation, Index, Sequence, Function, Type, Schema, Role }
 
+// `lower` is the name in small letters, worked out once, because completion compares it on every key.
 pub struct Field {
     pub name: str
     pub lower: str
@@ -30,6 +36,9 @@ pub struct Object {
     pub oid: u32 = 0
 }
 
+// A `Vec` is a list, a `Set` knows whether something is in it, and a `Map` finds a value by its key.
+// An "oid" is the number PostgreSQL gives to each thing. No two tables share one, not even in different schemas, so
+// the maps below use it as their key.
 pub struct Catalog {
     pub objects: Vec<Object> = []
     /// Every keyword of this server, and those that must be quoted to be used as a name.
@@ -43,6 +52,7 @@ pub struct Catalog {
 }
 
 /// Where the table or view `oid` is in `objects`.
+// `fn Catalog.relation(c: Catalog, ...)` is a method, called as `catalog.relation(oid)`.
 pub fn Catalog.relation(c: Catalog, oid: u32) -> Option<u64> { c.places.lookup(oid) }
 
 /// The table or view called `schema.name`.
@@ -80,6 +90,7 @@ pub fn Object.new(kind: ObjectKind, schema: str, name: str, detail: str, visible
 
 /// Objects, then the columns of tables and views, then keywords, then keys. Functions that only PostgreSQL
 /// itself can call are left out: they take or return `internal`.
+// `r#"` starts a raw text that ends at `"#`. Quotes, `$` and backslashes in it mean only themselves.
 pub const CATALOG_SQL: str = r#"
 SELECT c.oid::text, CASE c.relkind WHEN 'i' THEN 'i' WHEN 'I' THEN 'i' WHEN 'S' THEN 'S' ELSE 'r' END, n.nspname, c.relname,
   CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table' WHEN 'S' THEN 'sequence' WHEN 'i' THEN 'index' WHEN 'I' THEN 'index' ELSE 'table' END,
@@ -114,9 +125,12 @@ pub fn build_catalog(results: Vec<Vec<Vec<Option<str>>>>) -> Catalog {
     if results.len() != 4 { return out }
     for row in results[0] {
         if row.len() != 6 { continue }
+        // A cell may be NULL, so it is an `Option`, and `?? ""` turns NULL into an empty text.
         let code = row[1].clone() ?? ""
         let kind: ObjectKind = if code == "r" { .Relation } else if code == "i" { .Index } else if code == "S" { .Sequence }
             else if code == "f" { .Function } else if code == "t" { .Type } else if code == "s" { .Schema } else { .Role }
+        // `object` can be changed until it is handed over with `move` two lines below. Using it after that
+        // would not compile.
         let object = Object.new(kind, row[2].clone() ?? "", row[3].clone() ?? "", row[4].clone() ?? "", row[5] == .Some("t"))
         object.oid = std.num.parse_u32(row[0].clone() ?? "") ?? 0
         out.add(move object)

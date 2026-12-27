@@ -1,5 +1,13 @@
 /// Works out what can come next at a place in a query. It reads the words around the caret rather
 /// than parsing SQL, because a query is rarely valid while it is being written.
+///
+/// [[complete]] at the end is the way in. It goes through these steps:
+///
+/// 1. `read_tokens` splits the SQL before the cursor into words, names and signs.
+/// 2. `find_sources` looks for the tables that are used, also after the cursor.
+/// 3. `expected` decides from the last words what fits here: a table, a value, or a keyword.
+/// 4. `offer` collects what matches the word being typed, each with a score.
+/// 5. The list is sorted by score and cut to a sensible length.
 namespace blood_pg
 
 pub struct Suggestion {
@@ -31,9 +39,11 @@ priv struct Token {
 priv struct Source { schema: str, name: str, alias: str }
 
 @derive(Copy, Eq)
+// `Object(ObjectKind)` carries which kind of thing is expected, such as a table or a role.
 priv enum Expect { Value, Keyword, Object(ObjectKind) }
 
 /// Shown before other keywords, the likeliest first.
+// A list of exactly 62 texts. Their order counts: the first ones are suggested first.
 priv const COMMON: [str; 62] = [
     "select", "from", "where", "join", "left", "inner", "on", "group", "order", "by", "having", "limit", "offset", "and", "or", "not",
     "null", "is", "in", "exists", "between", "like", "ilike", "as", "distinct", "union", "all", "case", "when", "then", "else", "end",
@@ -60,6 +70,8 @@ priv fn piece_end(sql: str, at: u64, escapes: bool) -> u64 {
 }
 
 /// The words of `sql`, and the start of a string or comment that is still open at its end.
+// Two results at once, as a tuple. The second is set when the cursor is inside a text or comment,
+// where completing would only be in the way.
 priv fn read_tokens(sql: str) -> (Vec<Token>, Option<u64>) {
     let out: Vec<Token> = []
     let i: u64 = 0
@@ -95,6 +107,7 @@ priv fn read_tokens(sql: str) -> (Vec<Token>, Option<u64>) {
 
 priv fn is_name(t: Token) -> bool { t.kind is .Word | .Quoted }
 
+// These two check the length first, so they can be asked about a place past the end.
 priv fn is_mark(tokens: Vec<Token>, at: u64, mark: str) -> bool { at < tokens.len() && tokens[at].kind is .Mark && tokens[at].text == mark }
 
 priv fn is_word(tokens: Vec<Token>, at: u64, word: str) -> bool { at < tokens.len() && tokens[at].kind is .Word && tokens[at].text == word }
@@ -109,6 +122,7 @@ priv fn ends_source(word: str) -> bool {
 }
 
 /// The tables a statement uses, wherever they are named, and the names its `WITH` defines.
+// `continue` goes on with the next word, and `break` leaves the inner loop.
 priv fn find_sources(t: Vec<Token>) -> (Vec<Source>, Vec<str>) {
     let sources: Vec<Source> = []
     let defined: Vec<str> = []
@@ -198,6 +212,7 @@ priv fn expected(cat: Catalog, t: Vec<Token>, k: u64) -> Expect {
 }
 
 /// How well `lower` matches what was typed, less being better, or `None`.
+// 0 is a perfect match. `.None` means that it does not match, so it is not offered at all.
 priv fn quality(lower: str, typed: str) -> Option<u64> {
     if lower == typed { return .Some(0) }
     if lower.starts_with(typed) { return .Some(1) }
@@ -205,6 +220,7 @@ priv fn quality(lower: str, typed: str) -> Option<u64> {
     if lower.contains("_$typed") { .Some(2) } else if lower.contains(typed) { .Some(3) } else { .None }
 }
 
+// What `offer` needs each time. `seen` prevents the same suggestion from appearing twice.
 priv struct Finder { typed: str, items: Vec<Suggestion>, seen: Set<str> }
 
 /// Adds a suggestion if it matches. `tier` says how likely its kind is here, less being likelier.
@@ -289,6 +305,7 @@ pub fn complete(cat: Catalog, text: str, caret: u64, asked: bool) -> Option<Comp
             break
         }
     }
+    // Names in front of a dot, as in `sales.orders.`, are collected from right to left.
     let k = before.len()
     let qualifiers: Vec<str> = []
     while k > 1 && is_mark(before, k - 1, ".") && is_name(before[k - 2]) {
@@ -358,6 +375,7 @@ pub fn complete(cat: Catalog, text: str, caret: u64, asked: bool) -> Option<Comp
         }
     }
     let items = move f.items
+    // Lower scores first. When two are equal the shorter name wins, and then the alphabet.
     items.sort_by { x, y =>
         match x.score.cmp(y.score) {
             .Equal => match x.label.len().cmp(y.label.len()) { .Equal => x.label.cmp(y.label), shorter => shorter },

@@ -1,4 +1,6 @@
 /// Queries kept under a name, per database, in a file only the user can read.
+///
+/// This works like `history.blood`: read the whole file, change the list, write it back.
 namespace blood_pg
 
 @derive(std.Json, Eq)
@@ -9,6 +11,7 @@ priv struct QueryFile { queries: Vec<NamedQuery> }
 
 /// Beside the saved connections.
 pub fn queries_path() -> Option<str> needs { std.sys.Env } {
+    // A `match` in one line. It returns the path if there is one, and passes `.None` on otherwise.
     match saved_path() { .Some(path) => .Some(std.path.join(std.path.parent(path) ?? ".", "queries.json")), .None => .None }
 }
 
@@ -31,6 +34,7 @@ pub fn load_queries(path: str, place: str) -> Result<Vec<NamedQuery>, str> needs
         .Ok(all) => {
             let out: Vec<NamedQuery> = []
             for q in all { if q.place == place { out.push(q.clone()) } }
+            // The block compares two entries. `cmp` says whether one comes before, after or with the other.
             out.sort_by { x, y => x.name.lower().cmp(y.name.lower()) }
             .Ok(out)
         },

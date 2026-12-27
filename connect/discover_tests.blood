@@ -1,4 +1,8 @@
 /// Tests for finding databases in Docker.
+///
+/// A `test "..." { ... }` block runs with `blood test`, and fails when an `assert` in it is false. The
+/// name says what should be true. The text below is a shortened answer from Docker, so that no Docker is
+/// needed to run them.
 namespace blood_pg
 
 priv const INSPECT: str = r#"[

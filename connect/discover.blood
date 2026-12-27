@@ -1,5 +1,12 @@
 /// Finds PostgreSQL in Docker: the containers there are, and the services that compose files in
 /// the home folder describe. Passwords found on the way stay in memory.
+///
+/// There are two sources. `docker inspect` describes the containers that exist, and compose files
+/// describe those that could be created. Both speak JSON, which `read_containers` and `read_compose`
+/// turn into a list of [[Found]]. These two only compute, so the tests feed them text and need no
+/// Docker.
+///
+/// [[serve_errands]] at the end is the background task that does all of this.
 namespace blood_pg
 
 @derive(Copy, Eq, Show)
@@ -11,6 +18,7 @@ pub enum FoundState {
 }
 
 @derive(Eq)
+// Only `name` and `state` have no default, so those two must always be given.
 pub struct Found {
     /// `project/service`, or the container's name.
     pub name: str
@@ -34,6 +42,7 @@ pub struct Found {
 
 /// Running ones first, then by name, which keeps projects together.
 pub fn in_order(move all: Vec<Found>) -> Vec<Found> {
+    // Compares running before not running, and only then the names.
     all.sort_by { x, y =>
         let first = if x.state is .Running { 0u64 } else { 1 }
         let second = if y.state is .Running { 0u64 } else { 1 }
@@ -69,6 +78,7 @@ pub fn find_docker() -> Option<Docker> needs { std.sys.Env, std.sys.Fs } {
     .Some(Docker { program, env, home: std.sys.Env.var("HOME") ?? "" })
 }
 
+// `cwd` is the folder it runs in, and `timeout_ns` ends it if it takes too long.
 priv fn docker_command(d: Docker, dir: str, args: Vec<str>, seconds: u64) -> std.sys.Command {
     let cmd = std.sys.command(d.program)
     for arg in args { cmd.args.push(arg.clone()) }
@@ -96,6 +106,8 @@ priv fn order_docker(d: Docker, dir: str, args: Vec<str>, seconds: u64) -> Resul
 /// Runs a `docker` command that only reads, and returns what it printed, or what went wrong.
 /// Gives up at once when `stop` is set, so that leaving the list never waits for a slow Docker.
 priv fn ask_docker(d: Docker, dir: str, args: Vec<str>, seconds: u64, stop: std.sync.Atomic<bool>) -> Result<str, str> needs { std.sys.Process } {
+    // `child` is the running program. It must be ended on every path, with `close` or `abort`, which the
+    // compiler checks. Reading waits a twentieth of a second at most, then `stop` is looked at again.
     let child = try { std.sys.spawn_stdin(docker_command(d, dir, args, seconds))? } catch { std.sys.IoError { kind, .. } => return .Err("cannot run ${d.program}: $kind") }
     child.close_stdin()
     let out = std.bytes.Bytes.new()
@@ -150,6 +162,7 @@ priv fn sign_in(mut f: Found, env: Map<str, str>) {
 }
 
 /// The address to reach a port that Docker published on `ip`.
+// "0.0.0.0" means that the port is open on every address of this computer, so the local one works.
 priv fn reachable(ip: str) -> str { if ip.is_empty() || ip == "0.0.0.0" || ip == "::" || ip == "::1" { "127.0.0.1" } else { ip.clone() } }
 
 /// Reads the output of `docker inspect`. `secrets` lists, for each container whose password is in
@@ -158,6 +171,7 @@ pub fn read_containers(text: str, mut secrets: Vec<(u64, str)>) -> Vec<Found> {
     let out: Vec<Found> = []
     let .Some(j) = read_json(text) else { return out }
     if j.is_empty() { return out }
+    // `j` is a flat list of lines (see `json.blood`), and `c` is the place of one container in it.
     for c in json_children(j, 0) {
         let env: Map<str, str> = Map.new()
         if json_find(j, c, ["Config", "Env"]) is .Some(list) {
@@ -293,6 +307,8 @@ priv fn skipped(dir: str, name: str, hidden: bool) -> bool {
 /// The most folders one search looks into, so that it always ends.
 priv const MOST_FOLDERS: u64 = 300_000
 
+// Folders still to visit wait in the list `todo`. Each one visited adds the folders inside it, until
+// the list is empty. `stop` is checked in between, so leaving the screen ends the search.
 /// The compose files under `home` that mention PostgreSQL, as a folder and a file name. The name
 /// is empty when Docker finds the file by itself.
 pub fn find_compose(home: str, stop: std.sync.Atomic<bool>) -> Vec<(str, str)> needs { std.sys.Fs } {
@@ -366,6 +382,8 @@ priv fn start_found(d: Docker, f: Found, stop: std.sync.Atomic<bool>) -> Result<
 {
     // Creating one may have to download its image first.
     let ran = if f.state is .Missing { order_docker(d, f.dir, compose_args(f.file, ["up", "-d", f.service.clone()]), 600) } else { order_docker(d, "", ["start", f.container.clone()], 60) }
+    // A container that runs is not ready yet: PostgreSQL needs a moment. So this tries to connect twice
+    // a second, for half a minute or a little more.
     if ran is .Err(why) { return .Err(why.clone()) }
     let last = "it did not start"
     for _i in 0..60u64 {

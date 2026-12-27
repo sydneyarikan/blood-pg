@@ -1,7 +1,11 @@
 /// How the tabs and panels are drawn.
+///
+/// Every function here only shows what is in `App`; the keys are in `panels.blood`. See the start of
+/// `view.blood` for how drawing works.
 namespace blood_pg
 
 /// All keys, for F1. A line without a second part is a heading.
+// A list of 53 pairs. When a line is added, the number has to change too, or it does not compile.
 pub const HELP: [(str, str); 53] = [
     ("Anywhere", ""),
     ("F1", "this list"),
@@ -58,6 +62,7 @@ pub const HELP: [(str, str); 53] = [
     ("Esc or q", "close, here and in every other panel"),
 ]
 
+// A short name for something written many times below.
 priv fn hint(key: str, label: str) -> tui.kit.KeyHint { tui.kit.KeyHint { key: key.clone(), label: label.clone() } }
 
 priv fn panel_hints(a: App) -> Vec<tui.kit.KeyHint> {
@@ -159,6 +164,7 @@ priv fn milliseconds(ms: f64) -> str { if ms >= 1000.0 { "${std.text.fmt_f64_fix
 priv fn draw_help(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     a.panel_table.clamp(HELP.len(), a.panel_rows)
+    // Only the rows that fit are drawn. The table state knows which those are.
     let (first, end) = a.panel_table.visible_bounds(HELP.len(), a.panel_rows)
     for i in first..end {
         let (key, what) = HELP[i]
@@ -198,6 +204,7 @@ priv fn draw_queries(mut a: App, mut v: tui.View<Msg>) {
 }
 
 /// A count without needless digits.
+// `f64` is a number with a fraction, and `1_000_000.0` is a million: the `_` is only for reading.
 priv fn count(x: f64) -> str { if x >= 1_000_000.0 { "${std.text.fmt_f64_fixed(x / 1_000_000.0, 1)}M" } else { std.text.fmt_f64_fixed(x, 0) } }
 
 priv fn draw_plan(mut a: App, room: u64, mut v: tui.View<Msg>) {
@@ -218,6 +225,7 @@ priv fn draw_plan(mut a: App, room: u64, mut v: tui.View<Msg>) {
     for i in first..end {
         let s = a.plan.steps[i]
         let on = i == a.panel_table.selected
+        // `if` gives a value: red for a step that took much of the time, then yellow, then grey.
         let heat = if s.share >= 0.3 { th.danger.foreground } else if s.share >= 0.1 { th.warn.foreground } else { th.quiet.foreground }
         let indent = ""
         for _d in 0..std.num.min(s.depth, 20) { indent.push("  ") }

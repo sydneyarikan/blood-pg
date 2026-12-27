@@ -1,10 +1,22 @@
 /// Talks to PostgreSQL. Everything here runs on background tasks, so a slow query never blocks
 /// the screen.
+///
+/// Two enums make up the conversation: a [[Job]] is a request from the screen, and a [[Msg]] is what
+/// comes back. [[serve]] is the loop that takes one job after the other. It is the best place to
+/// begin reading, followed by `do_job` and `run_sql`.
+///
+/// `pg` is the PostgreSQL driver, a package that comes with Blood.
 namespace blood_pg
 
 /// Rows read at a time.
+// `u64` is a whole number from 0 up. `u8`, `u32` and `i64` (which can be negative) are others.
 pub const PAGE: u64 = 500
 
+// An enum lists the cases a value can be. Those with braces carry named fields, those with round
+// brackets carry values without names, and `More` or `Tables` carry nothing.
+//
+// A cell in a result is an `Option<str>`, because NULL is not the same as an empty text. So rows
+// are `Vec<Vec<Option<str>>>`: a list of rows, each a list of cells that may be missing.
 pub enum Job {
     /// Run what the user wrote, or a query made for them, and call the result `title`.
     /// `lead` is what stands before it in the editor, to count lines from.
@@ -66,6 +78,8 @@ pub struct ResultSet {
 @derive(Copy, Eq, Show)
 pub enum TxState { None, Open, Broken }
 
+// The `Pick...` cases at the end do not come from the server. They are mouse clicks, which reach the
+// screen the same way.
 pub enum Msg {
     Connected { pid: u32, version: str }
     Tables(Vec<Relation>)
@@ -119,6 +133,7 @@ priv enum Cursor {
     Users
 }
 
+// PostgreSQL describes itself in tables called `pg_catalog`. This is how the list is made.
 priv const TABLES_SQL: str = "SELECT n.nspname, c.relname, c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v','m','p','f') AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' ORDER BY n.nspname <> 'public', n.nspname, c.relname"
 
 /// The columns of a table, for `d` in the table list.
@@ -143,6 +158,7 @@ pub fn explain(e: pg.Error, sql: str, shift: u64, lead: str = "") -> str {
             if !s.hint.is_empty() { out.push("\nHint: ${s.hint}") }
             out
         },
+        // `|` puts several cases into one branch, as long as they all have a `why`.
         .Config(why) | .Io(why) | .Protocol(why) | .Auth(why) | .Tls(why) | .Codec(why) | .Unsupported(why) => why.clone(),
         .Closed => "the connection is closed",
     }
@@ -151,6 +167,7 @@ pub fn explain(e: pg.Error, sql: str, shift: u64, lead: str = "") -> str {
 priv fn cell(value: Option<Vec<u8>>) -> Option<str> {
     match value {
         .None => .None,
+        // Values arrive as bytes. Those that are not valid text are shown in hexadecimal.
         .Some(bytes) => .Some(std.text.from_utf8_slice(bytes) ?? pg.encode_bytea_hex(bytes)),
     }
 }
@@ -177,6 +194,7 @@ priv fn to_columns(fields: Vec<pg.FieldDesc>) -> Vec<Column> {
 
 /// Ends the open cursor, if any. Committing keeps what the query itself did, such as `nextval`.
 priv fn close_cursor(mut c: pg.Conn, mut cursor: Cursor) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    // `cursor` is `mut`, so setting it here changes the variable of the caller.
     let was = cursor
     cursor = .None
     match was {
@@ -195,10 +213,15 @@ priv fn fetch(mut c: pg.Conn, mut cursor: Cursor) -> pg.QueryResult needs { std.
     page
 }
 
+// A cursor is a query that PostgreSQL keeps open and hands out in portions. It is why a table with
+// millions of rows opens at once and needs little memory. A cursor only lives inside a transaction,
+// so one is started for it unless the user already has one.
 priv const DECLARE: str = "DECLARE blood_pg_cursor NO SCROLL CURSOR FOR "
 
 /// Runs `sql`: through a cursor when it is a single query, else as it is.
+// `mut c` means that this uses the connection, `mut cursor` that it may open or close the cursor.
 priv fn run_sql(mut c: pg.Conn, mut cursor: Cursor, sql: str, title: str) -> ResultSet needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    // Times are counted in nanoseconds: a billion of them are one second.
     let start = std.perf.now_ns()
     if !(c.tx_status() is .Failed) {
         if pageable(sql) is .Some(query) {
@@ -224,6 +247,7 @@ priv fn run_sql(mut c: pg.Conn, mut cursor: Cursor, sql: str, title: str) -> Res
     let results = c.simple_query(sql)?
     let count = results.len()
     // Show the last result that has columns; the rest only say what they did.
+    // An empty `Option` or list has no value to tell its type from, so the type is written out.
     let shown: Option<u64> = .None
     let tags: Vec<str> = []
     for i in 0..count {
@@ -240,6 +264,7 @@ priv fn run_sql(mut c: pg.Conn, mut cursor: Cursor, sql: str, title: str) -> Res
 
 priv fn list_tables(mut c: pg.Conn) -> Vec<Relation> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let out: Vec<Relation> = []
+    // `simple_query` can run several statements, so it returns a list of results.
     for result in c.simple_query(TABLES_SQL)? {
         for row in to_rows(result.rows) {
             if row.len() == 3 {
@@ -260,9 +285,11 @@ priv fn read_catalog(mut c: pg.Conn) -> Msg needs { std.sys.Net, std.sys.Poll } 
 
 /// The user stopped an export.
 @derive(Copy)
+// A failure of our own. It has no fields, because there is nothing more to say about it.
 priv struct Stopped {}
 
 /// Writes every row to `file`, reading what is left one page at a time, and returns how many.
+// This one can fail in three ways. `export` below catches each of them separately.
 priv fn write_rows(mut c: pg.Conn, mut cursor: Cursor, file: std.sys.AtomicFile, columns: Vec<str>, rows: Vec<Vec<Option<str>>>, stop: std.sync.Atomic<bool>) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { pg.Error, std.sys.IoError, Stopped }
 {
@@ -273,6 +300,7 @@ priv fn write_rows(mut c: pg.Conn, mut cursor: Cursor, file: std.sys.AtomicFile,
     for row in rows { push_csv(mut out, row) }
     file.write_all(out)?
     let count = rows.len()
+    // `is` tests which case an enum or `Option` is in. `!` in front means "not".
     while !(cursor is .None) {
         // The server only stops a query it is running, so a request that comes between two pages
         // has to be noticed here.
@@ -296,6 +324,8 @@ priv fn export(mut c: pg.Conn, mut cursor: Cursor, target: str, replace: bool, c
     let file = std.sys.AtomicFile.create(target, 420) catch {
         std.sys.IoError { kind, .. } => return .ExportFailed { why: "Cannot write $target: $kind", more: !(cursor is .None) }
     }
+    // `try { ... } catch { ... }` as an expression: the `.Ok` line gives the value if all goes well, and
+    // otherwise the matching branch of `catch` does. `{ kind, .. }` takes one field and ignores the rest.
     let result: Result<u64, str> = try {
         .Ok(write_rows(mut c, mut cursor, file, columns, rows, stop)?)
     } catch {
@@ -305,6 +335,8 @@ priv fn export(mut c: pg.Conn, mut cursor: Cursor, target: str, replace: bool, c
     }
     match result {
         .Ok(count) => try {
+            // An open file has to be finished exactly once, with `commit` or `abort`. The compiler refuses
+            // a path where that is forgotten or done twice.
             std.sys.AtomicFile.commit(move file)?
             Msg.Exported { path: target.clone(), rows: count }
         } catch { std.sys.IoError { kind, .. } => Msg.ExportFailed { why: "Cannot write $target: $kind", more: false } },
@@ -318,6 +350,8 @@ priv fn export(mut c: pg.Conn, mut cursor: Cursor, target: str, replace: bool, c
 
 /// Runs an `UPDATE` that must change exactly one row, inside the user's transaction if they have
 /// one open.
+// A savepoint is a mark inside a transaction. Going back to it undoes only what came after, so a
+// failed change does not cost the user the rest of their transaction.
 priv fn change_row(mut c: pg.Conn, mut cursor: Cursor, sql: str) -> Msg needs { std.sys.Net, std.sys.Poll } {
     let own = true
     try {
@@ -368,6 +402,8 @@ priv fn import(mut c: pg.Conn, mut cursor: Cursor, path: str, sql: str, stop: st
         close_cursor(mut c, mut cursor)?
         let file = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move file)
+        // The block in braces is a function that `copy_in` calls again and again for the next piece of the
+        // file, until it returns `false`. It can use the variables around it, such as `file` and `trouble`.
         let rows = c.copy_in(sql) { mut out =>
             if stop.load(.Acquire) {
                 trouble = "Import cancelled"
@@ -392,6 +428,8 @@ priv fn import(mut c: pg.Conn, mut cursor: Cursor, path: str, sql: str, stop: st
 }
 
 /// Does one job and says how it went.
+// Each branch wraps its work in `try`, so a failed query becomes a message and never ends the task.
+// `e =>` without a type catches every failure.
 priv fn do_job(mut c: pg.Conn, mut cursor: Cursor, job: Job, stop: std.sync.Atomic<bool>) -> Msg needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     match job {
         .Run { sql, title, lead } => try {
@@ -448,6 +486,9 @@ priv fn tx_state(c: pg.Conn, cursor: Cursor) -> TxState {
 }
 
 /// Runs jobs, connecting first and again whenever the connection was lost, until `jobs` closes.
+// This runs as a background task. The outer loop connects, and the inner one works until the
+// connection is lost. `jobs.recv()` waits for the next job, and fails when the queue is closed,
+// which is how the screen says goodbye. `(try x).ok()` turns such a failure into `.None`.
 pub fn serve(config: pg.Config, jobs: std.sync.Channel<Job>, stop: std.sync.Atomic<bool>, news: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, terminal.TermWakeSys }
 {
@@ -459,6 +500,8 @@ pub fn serve(config: pg.Config, jobs: std.sync.Channel<Job>, stop: std.sync.Atom
             e => {
                 let why = explain(e, "", std.u64.MAX)
                 if first {
+                    // `waker.wake()` tells the screen to look into the queue. Without it, the message would only be
+                    // seen at the next key press.
                     let _ = news.send(.Fatal(why))
                     let _ = waker.wake()
                     return
@@ -478,6 +521,7 @@ pub fn serve(config: pg.Config, jobs: std.sync.Channel<Job>, stop: std.sync.Atom
         let cursor: Cursor = .None
         let open = true
         while !conn.is_closed() {
+            // `replace` puts in a new value and returns the old one.
             let next = std.mem.replace(mut waiting, .None)
             if next is .None { next = (try jobs.recv()).ok() }
             let .Some(job) = next else {
@@ -512,6 +556,7 @@ pub fn serve(config: pg.Config, jobs: std.sync.Channel<Job>, stop: std.sync.Atom
 }
 
 /// The lists about the server. None of them waits for a lock.
+// `[str; 3]` is a list of exactly three texts. Its size never changes, unlike that of a `Vec`.
 priv const WATCH_SQL: [str; 3] = [
     r#"SELECT pid, usename AS "user", datname AS "database", coalesce(state, '') AS state,
   coalesce(pg_catalog.date_trunc('second', pg_catalog.clock_timestamp() - CASE WHEN state = 'active' THEN query_start ELSE state_change END)::text, '') AS "for",
@@ -561,6 +606,7 @@ pub fn serve_asides(config: pg.Config, asks: std.sync.Channel<Aside>, news: std.
     let own = config.clone()
     // Table sizes need a lock, so give up soon rather than wait behind someone else's.
     own.options = "${config.options} -c lock_timeout=1000 -c statement_timeout=10000"
+    // Waits for a request, and ends the loop once the queue is closed.
     while (try asks.recv()).ok() is .Some(first) {
         if first is .Rest { continue }
         let conn = pg.connect(own) catch {

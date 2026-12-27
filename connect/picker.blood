@@ -1,4 +1,10 @@
 /// The list of connections, both saved ones and those found in Docker, and the form that adds or changes one.
+///
+/// This is the first screen. It is built like the other one (see `screen/app.blood`): [[Picker]] is the
+/// state, [[picker_event]] takes keys, [[picker_update]] takes messages from the background, and
+/// [[draw_picker]] shows it.
+///
+/// The rows are the saved connections, followed by the databases found in Docker that are not saved.
 namespace blood_pg
 
 pub enum PickMsg {
@@ -18,6 +24,7 @@ pub enum PickMsg {
 }
 
 priv const LABELS: [str; 9] = ["Name", "Host", "Port", "User", "Database", "Password", "or .env file", "  variable in it", "SSL mode"]
+// Names for the places in the list of fields, so the code below can say `t[HOST]` and not `t[1]`.
 priv const NAME: u64 = 0
 priv const HOST: u64 = 1
 priv const PORT: u64 = 2
@@ -38,6 +45,8 @@ pub struct Form {
     pub changes: Option<u64> = .None
 }
 
+// As in `App`, anything slow or risky is only noted down here, in `errand` and `changed`, and `main`
+// takes care of it.
 pub struct Picker {
     pub list: Vec<Saved>
     pub table: tui.kit.TableState = tui.kit.TableState {}
@@ -68,6 +77,7 @@ pub struct Picker {
 }
 
 /// The found databases that no saved connection leads to.
+// This is worked out anew each time it is needed. The lists are short, and so it is never out of date.
 pub fn Picker.extra(p: Picker) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..p.found.len() {
@@ -98,6 +108,7 @@ pub fn Picker.target(p: Picker, row: u64) -> Option<Saved> {
 }
 
 /// Opens a row, or asks to start its database first.
+// `.Quit` closes the list. `main` then opens the connection in `p.chosen`.
 priv fn open_row(mut p: Picker, row: u64) -> tui.Action {
     if p.found_at(row) is .Some(i) {
         let f = p.found[i].clone()
@@ -122,6 +133,7 @@ priv fn search(mut p: Picker) {
 }
 
 /// Shows what was found, keeping the selection on the same connection.
+// The row number of a connection changes when others appear above it, so it is found by its name.
 priv fn take_found(mut p: Picker, move list: Vec<Found>) {
     let row = p.table.selected
     let name = match p.target(row) { .Some(s) => s.name.clone(), .None => "" }
@@ -139,6 +151,7 @@ priv fn form_of(s: Saved, changes: Option<u64>) -> Form {
 }
 
 /// The connection the form describes, or what is wrong with it.
+// Each check returns at once with a sentence for the user. Only a form without mistakes gets to the end.
 priv fn finish_form(f: Form, list: Vec<Saved>) -> Result<Saved, str> {
     let t: Vec<str> = []
     // A password may start or end with a space.
@@ -208,6 +221,7 @@ priv fn form_key(mut p: Picker, code: u32, mods: u8) -> tui.Action {
         return .Redraw
     }
     if code == terminal.KEY_UP || (code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0) {
+        // `%` is the rest of a division. It makes the first field follow the last one.
         f.at = (f.at + count - 1) % count
     } else if code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
         f.at = (f.at + 1) % count
@@ -236,6 +250,7 @@ pub fn picker_update(mut p: Picker, move msg: PickMsg) -> tui.Action {
             p.table.select(row, count, p.rows)
         },
         .Found { list, done, problem } => {
+            // A search takes a while, and its result can come at any moment.
             // While a question about a row is open, or its database starts, the rows must not move.
             if p.start is .None { take_found(mut p, move list) }
             p.searching = !done
@@ -470,6 +485,7 @@ pub fn draw_picker(mut p: Picker, mut v: tui.View<PickMsg>) {
                 v.text_untrusted("${p.pages.text}▏", width: .Fill, height: .fixed(1), cut: .Left, foreground: th.text.foreground)
             } else { v.text_untrusted(p.note, width: .Fill, height: .fixed(1), foreground: if p.failed { th.danger.foreground } else { th.ok.foreground }) }
         }
+        // The pages for snapshots and comparing are in `copies/screen.blood`.
         let special = page_hints(p)
         let keys: Vec<tui.kit.KeyHint> = if !special.is_empty() { special } else if p.form is .Some(_) { [
             tui.kit.KeyHint { key: "tab", label: "next field" }, tui.kit.KeyHint { key: "space", label: "switch read-only" },

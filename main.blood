@@ -1,21 +1,53 @@
 /// `blood-pg [URL]`: a PostgreSQL client for the terminal.
+///
+/// Start reading here. The program has two screens: the list of connections ([[show_picker]]) and
+/// the work with one database ([[show_screen]]). [[work]] goes back and forth between them.
+///
+/// Both screens are built the same way, and it helps to know this before reading on:
+///
+/// 1. The state is one big struct: `Picker` for the list, `App` for the database screen.
+/// 2. A key press goes to a function that changes the state, and never waits for anything.
+/// 3. A draw function shows the state. It runs again after every change.
+/// 4. Slow work, such as a query, is a value put into a queue. A background task takes it out, does
+///    it, and sends back a message, which changes the state again.
+///
+/// So the screen stays usable meanwhile, and the state is only ever changed in one place.
+///
+/// The basics of the language, as far as this file needs them:
+///
+/// - `let x = ...` makes a value. It can be changed later with `x = ...`, without a special word.
+/// - `-> T` is what a function returns. The last expression in it is the result, without `return`.
+/// - `needs { ... }` lists what a function may touch outside the program, such as files, the network
+///   or the environment. The compiler checks it, and callers have to list it too.
+/// - `fails { E }` lists how it can fail. Callers write `f()?` to pass the failure on, `f() ?? x` to
+///   use `x` instead, or `catch` to look at it.
+/// - A parameter is only lent to a function, which can read it. `mut` lets it make changes, `move`
+///   hands the value over for good, and `.clone()` makes a copy to keep.
+/// - `Option<T>` is `.Some(value)` or `.None`, and `Result<T, E>` is `.Ok(value)` or `.Err(why)`.
+///   There is no null: a value that may be missing has to say so in its type.
+/// - `priv` things can be used in all files with the same `namespace`, but not by other packages.
 namespace blood_pg
 
+// `const` is a value known when the program is built. `\n` in a text is a line break.
 priv const USAGE: str = "usage: blood-pg [NAME | postgres://USER@HOST:PORT/DATABASE]\n\nWithout arguments it lists your saved connections and the PostgreSQL databases in Docker;\nNAME opens one of them directly. F9 goes back to the list.\nIf PGHOST, PGUSER or PGDATABASE is set, it connects there instead, also using PGPORT and PGSSLMODE.\nPGPASSWORD is used whenever a URL has no password.\n"
 
 /// Where to connect: `url` when there is one, else the usual `PG*` variables.
 pub fn read_config(url: str) -> pg.Config needs { std.sys.Env } fails { pg.Error } {
     let password = std.sys.Env.var("PGPASSWORD") ?? ""
+    // `if` is an expression here: whichever block runs, its last line becomes `config`.
     let config = if !url.is_empty() {
         pg.Config.from_url(url)?
     } else {
         let host = std.sys.Env.var("PGHOST") ?? "127.0.0.1"
         if host.starts_with("/") { fail pg.Error.Config("PGHOST is a Unix socket, and the driver only speaks TCP; try PGHOST=127.0.0.1") }
+        // `??` can be chained: the first variable that is set wins, and "postgres" is the last resort.
         let user = std.sys.Env.var("PGUSER") ?? std.sys.Env.var("USER") ?? "postgres"
         let port_text = std.sys.Env.var("PGPORT") ?? "5432"
         let port = std.num.parse_u64(port_text) ?? 0
         if port == 0 || port > 65535 { fail pg.Error.Config("PGPORT is not a port: $port_text") }
         let mode = std.sys.Env.var("PGSSLMODE") ?? "prefer"
+        // `let ... else` takes the value out of an `Option`. The `else` part has to leave the function,
+        // so below this line `sslmode` is certain to exist.
         let .Some(sslmode) = parse_sslmode(mode) else { fail pg.Error.Config("PGSSLMODE must be disable, prefer, require or verify-full, not $mode") }
         let database = std.sys.Env.var("PGDATABASE") ?? user.clone()
         pg.Config { host, port: port.to_u16(), user, database, sslmode }
@@ -31,8 +63,12 @@ priv fn absolute(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if full.starts_with("/") { full } else { std.path.join(std.path.resolve(".") ?? ".", full) }
 }
 
+// The state in `App` cannot save files or run queries. It only collects what should happen, in
+// `unsaved`, `copied`, `jobs` and so on, and this function then does it. That keeps `App` easy to
+// test: a test presses keys and looks at what was asked for.
 /// Hands over what the last event asked for.
 priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std.sync.Atomic<bool>, cancels: std.sync.Channel<u32>, asides: std.sync.Channel<Aside>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // `take` moves the list out and leaves an empty one behind, so nothing is done twice.
     for sql in std.mem.take(mut a.unsaved) {
         if history_path() is .Some(path) { a.history_problem = store_history(path, address, sql) ?? "" }
     }
@@ -44,8 +80,11 @@ priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std
         say(mut a, if copy_out(text) { "Copied the $what" } else { "Sent the $what to the terminal's clipboard. If pasting gives nothing, install wl-clipboard or xclip." }, false)
     }
     for ask in move std.mem.take(mut a.asides) { let _ = asides.send(move ask) }
+    // `move` in a loop hands over each item, instead of only lending it.
     for job in move std.mem.take(mut a.jobs) {
         stop.store(false, .Release)
+        // `match` picks the branch that fits, and takes the fields out by name. `other` fits everything
+        // that is left. The compiler complains if a case is missing.
         match move job {
             // Done here because reading the environment is not safe on a background task.
             .Export { path, replace, columns, rows } => {
@@ -63,9 +102,13 @@ priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std
 }
 
 /// How a session ended: the exit status, why it never connected, or that the user wants another.
+// Three endings, two of which carry something along. The caller has to `match` on them, so it
+// cannot forget one.
 priv enum Ended { Status(u8), Unreachable(str), Switch }
 
 /// Works with one database until the user leaves it. `kept` holds the screens left earlier.
+// `needs` above is long because this function holds the whole program together. The functions it
+// calls ask for much less.
 priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, mut kept: Vec<App>) -> Ended
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
@@ -85,7 +128,9 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
     defer std.sync.Channel.release(asides)
     let waker = wake.waker()
     let address = "${config.user}@${config.host}:${config.port}/${config.database}"
+    // Fields that are not mentioned get the defaults written in the struct.
     let app = App { place: "", address: address.clone() }
+    // Was this database open before? Then go on with the screen as it was left.
     for i in 0..kept.len() {
         if kept[i].address == address {
             app = try { kept.remove(i)? } catch { _ => App { place: "", address: address.clone() } }
@@ -109,11 +154,19 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
         }
     }
     let stop = std.sync.Atomic.new<bool>(false)
+    // `scope` is a block that can start tasks with `fork`, which then run at the same time as the
+    // rest. The block only ends when all of them have, so no task is ever left behind.
+    //
+    // There are three, each with a connection of its own: one runs the queries, one asks the server to
+    // cancel (the first is busy then), and one watches the server for F7.
     let status = scope {
         let worker = fork { serve(config, jobs, stop, news, waker) }
         let canceller = fork { serve_cancels(config, cancels, news, waker) }
         let watcher = fork { serve_asides(config, asides, news, waker) }
         let status = tui.run(
+            // `tui.run` is the loop of the screen. The three blocks in braces are functions given to it:
+            // draw, handle a message from a background task, handle a key. The names before `=>` are their
+            // parameters.
             mut rt, mut app, run, wake, news,
             { mut a, mut v =>
                 draw(mut a, mut v)
@@ -131,6 +184,7 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
                 action
             },
         )
+        // The screen is gone. Closing the queues tells the tasks that nothing more will come.
         std.sync.Channel.close(cancels)
         std.sync.Channel.close(asides)
         std.sync.Channel.close(jobs)
@@ -171,6 +225,7 @@ priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
     defer std.sync.Channel.release(errands)
     let waker = wake.waker()
     let stop = std.sync.Atomic.new<bool>(false)
+    // The list may be shown again and again, so what the last visit left behind is cleared first.
     p.chosen = .None
     p.start = .None
     p.starting = false
@@ -181,6 +236,7 @@ priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
         let _ = errands.send(.Search)
     }
     scope {
+        // Searching Docker and copying databases both happen in this one task, one after the other.
         let helper = fork { serve_errands(docker, errands, stop, halt, news, waker) }
         let status = tui.run(
             mut rt, mut p, run, wake, news,
@@ -305,10 +361,12 @@ priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Do
     let p = Picker { list: list.clone() }
     p.pages.folder = std.path.join(std.sys.Env.var("HOME") ?? "", "blood-pg-backups")
     let kept: Vec<App> = []
+    // `next` is what to open now. While it is `.None`, the list is shown.
     let next: Option<Goal> = first.clone()
     // Where the user is, to go back to from the list.
     let current: Option<Goal> = .None
     while true {
+        // `continue` starts the loop again, so every path through this `else` ends with one or returns.
         let .Some(goal) = next.clone() else {
             let status = show_picker(mut p, path, docker)
             if p.quit { return 0 }
@@ -345,6 +403,7 @@ priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Do
             continue
         }
         next = .None
+        // This line runs the whole database screen, and comes back when the user leaves it.
         match show_screen(goal.config, goal.name, goal.read_only, goal.script, mut kept) {
             .Status(code) => return code,
             .Switch => {
@@ -374,6 +433,7 @@ priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Do
 priv fn begin(target: str, from_env: bool) -> u8
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
+    // `||` is "or" and `&&` is "and". The right side is only looked at when it matters.
     let direct = target.contains("://") || (target.is_empty() && from_env)
     let path = saved_path() ?? ""
     if path.is_empty() && !direct { return complain("HOME is not set, so there are no saved connections") }
@@ -400,6 +460,10 @@ priv fn begin(target: str, from_env: bool) -> u8
     work(first, list, path, docker)
 }
 
+// Every program starts at `main`. The number it returns is the exit status: 0 means success.
+//
+// `provide` hands out the real network, files, clock and so on. This is the only place that does.
+// Everything else has to ask with `needs`, which is why tests can run without any of it.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let args = std.os.args()

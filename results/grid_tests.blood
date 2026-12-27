@@ -1,4 +1,7 @@
 /// Tests for statements, blanks and what can be made of a result.
+///
+/// A `test "..." { ... }` block runs with `blood test`, and fails when an `assert` in it is false. The
+/// name says what should be true. In `picked`, the sign `|` marks where the cursor is.
 namespace blood_pg
 
 priv fn picked(marked: str) -> str {

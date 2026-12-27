@@ -1,4 +1,8 @@
 /// Tests for the history and the CSV export.
+///
+/// A `test "..." { ... }` block runs with `blood test`, and fails when an `assert` in it is false. The
+/// name says what should be true. `provide { std.sys.MemFs }` swaps the real files for ones in memory. The code
+/// under test only says `needs { std.sys.Fs }`, so it cannot tell the difference.
 namespace blood_pg
 
 priv fn line(row: Vec<Option<str>>) -> str {

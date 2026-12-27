@@ -21,6 +21,8 @@ pub fn Paint.new(cols: u64, rows: u64) -> Paint {
     p
 }
 
+// The cells are one long list, row after row, so column `x` of row `y` is at `y * cols + x`. Anything
+// outside is ignored, which saves every caller from checking.
 pub fn Paint.put(mut p: Paint, x: u64, y: u64, c: u32, tone: Tone) {
     if x >= p.cols || y >= p.rows { return }
     p.cells[y * p.cols + x] = c
@@ -56,6 +58,7 @@ pub fn draw_paint(p: Paint, mut v: tui.View<Msg>) {
                 let x: u64 = 0
                 while x < p.cols {
                     let tone = p.tones[y * p.cols + x]
+                    // Neighbouring cells of the same colour are shown as one piece, which is much faster.
                     let run: str = ""
                     while x < p.cols && p.tones[y * p.cols + x] == tone {
                         if p.cells[y * p.cols + x] != 0 { std.text.push_scalar(mut run, p.cells[y * p.cols + x]) }

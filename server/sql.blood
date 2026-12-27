@@ -1,6 +1,15 @@
 /// Just enough SQL scanning to tell which statements can be read a page at a time.
+///
+/// SQL is read byte by byte here. `sql.byte(i)` is the byte at place `i`, and `'a'` is simply the
+/// number that stands for the letter a, so letters can be compared like numbers. This is safe with
+/// text in any language, because the bytes of letters outside ASCII are all 128 or more, and never
+/// look like a quote or a semicolon.
+///
+/// Many functions here take a place `at` and return the place after something. A loop then jumps
+/// from one such place to the next, which is how it skips over texts and comments.
 namespace blood_pg
 
+// A function whose body is a single expression. Its value is the result, without `return`.
 priv fn is_word_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
 
 priv fn is_word_byte(b: u8) -> bool { is_word_start(b) || (b >= '0' && b <= '9') || b == '$' }
@@ -9,6 +18,7 @@ priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
 
 /// Past the closing quote of the text that opens at `at`, or the end when it is never closed.
 priv fn quote_end(sql: str, at: u64, escapes: bool) -> u64 {
+    // Two quotes in a row inside a text mean one quote, as in `'it''s'`, and do not end it.
     let quote = sql.byte(at)
     let i = at + 1
     while i < sql.len() {
@@ -30,7 +40,10 @@ priv fn dollar_end(sql: str, at: u64) -> u64 {
     while i < sql.len() && is_word_byte(sql.byte(i)) && sql.byte(i) != '$' { i += 1 }
     if i >= sql.len() || sql.byte(i) != '$' { return at + 1 }
     if i > at + 1 && !is_word_start(sql.byte(at + 1)) { return at + 1 }
+    // `sql[a..b]` is the part from `a` up to but not including `b`. It only looks into `sql`, so
+    // `clone` makes a text of its own.
     let tag = sql[at..i + 1].clone()
+    // `find_from` fails when there is nothing to find, and `??` gives a value for that case.
     let close = sql.find_from(tag, i + 1) ?? sql.len()
     std.num.min(close + tag.len(), sql.len())
 }
@@ -62,6 +75,8 @@ priv fn comment_end(sql: str, at: u64) -> u64 {
 
 /// `sql` without its last semicolon when it is one query that a cursor can read, else `None`.
 /// When unsure it answers `None`, and the statement then runs the ordinary way.
+// This decides whether `db.blood` may use a cursor. A wrong "yes" could break a query, while a wrong
+// "no" only means that all rows are read at once. So any doubt leads to `.None`.
 pub fn pageable(sql: str) -> Option<str> {
     let first: str = ""
     let stop: Option<u64> = .None
@@ -117,6 +132,8 @@ pub fn pageable(sql: str) -> Option<str> {
 }
 
 /// `name` as a quoted SQL identifier.
+// Everything that puts names or values into SQL goes through these two functions. They double the
+// quotes inside, so that a name or value can never end early and turn into a command.
 pub fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
 
 /// `text` as a SQL string.
@@ -130,6 +147,7 @@ pub fn line_and_column(sql: str, position: u64) -> (u64, u64) {
     let line: u64 = 1
     let column: u64 = 1
     let at: u64 = 1
+    // `chars` gives whole characters, and PostgreSQL counts those rather than bytes.
     for c in sql.chars() {
         if at >= position { break }
         if c == '\n' {
@@ -158,6 +176,8 @@ priv fn piece(sql: str, at: u64) -> u64 {
 }
 
 /// Where each statement of `sql` starts and ends, with its semicolon. Comments alone are none.
+// `(u64, u64)` is a tuple: two values without names, here where a statement starts and ends. They are
+// read with `.0` and `.1`, or taken apart with `let (start, end) = ...`.
 pub fn statements(sql: str) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let start: Option<u64> = .None
@@ -213,6 +233,7 @@ pub fn statements(sql: str) -> Vec<(u64, u64)> {
 pub fn statement_at(sql: str, caret: u64) -> Option<(u64, u64)> {
     let all = statements(sql)
     if all.len() == 1 { return .Some(all[0]) }
+    // `0..n` counts from 0 to n - 1, which are exactly the places in a list of n things.
     for i in 0..all.len() {
         let (start, end) = all[i]
         if caret < start { return .None }
@@ -224,6 +245,7 @@ pub fn statement_at(sql: str, caret: u64) -> Option<(u64, u64)> {
 }
 
 /// A place in a query to fill in, written `{{name}}`.
+// `@derive(Eq)` lets the compiler write `==` for this struct, comparing field by field.
 @derive(Eq)
 pub struct Blank {
     pub name: str
@@ -291,6 +313,7 @@ pub fn fill_blanks(sql: str, values: Map<str, str>) -> str {
 /// How many characters `text` has, which is how PostgreSQL counts positions.
 pub fn characters(text: str) -> u64 {
     let n: u64 = 0
+    // A name that starts with `_` says that the value is not used.
     for _c in text.chars() { n += 1 }
     n
 }

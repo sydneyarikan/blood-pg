@@ -1,4 +1,11 @@
 /// The questions in the bottom line, and the panels that open in place of the results.
+///
+/// A [[Panel]] is what `App.panel` shows in place of the results, and only one is open at a time.
+/// Each has a `..._key` function here and a `draw_...` function in `panels_view.blood`.
+///
+/// An [[Ask]] waits for a line of text and a [[Confirm]] for yes or no. Both remember what they are
+/// about in their `kind`, and [[answer]] and [[agree]] continue from there. The program never stops to
+/// wait for the answer: it just goes on drawing until a key brings it.
 namespace blood_pg
 
 @derive(Copy, Eq, Show)
@@ -11,6 +18,7 @@ pub enum How { Run, Plan }
 /// A query waiting for its blanks to be filled in, one after the other.
 pub struct Filling { pub sql: str, pub lead: str, pub how: How, pub names: Vec<str>, pub at: u64 = 0 }
 
+// `Import` carries the table it is about, because the user may select another one meanwhile.
 pub enum AskKind {
     /// A value for the current blank.
     Blank
@@ -47,6 +55,7 @@ pub struct Change {
 pub fn asking(a: App) -> bool { a.ask is .Some(_) || a.confirm is .Some(_) || a.copying }
 
 /// Whether a panel takes the whole height, and the editor is hidden meanwhile.
+// `is` with `|` tests for several cases at once.
 pub fn is_tall(p: Panel) -> bool { p is .Help | .Plan | .Activity | .Map }
 
 pub fn open_panel(mut a: App, p: Panel) {
@@ -64,6 +73,7 @@ pub fn close_panel(mut a: App) {
 
 priv fn is_function_key(ev: terminal.Event) -> bool {
     let .Key { code, .. } = ev else { return false }
+    // The function keys have numbers in a row, so F3 is `KEY_F1 + 2`.
     code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 9
 }
 
@@ -97,6 +107,8 @@ priv fn function_key(mut a: App, ev: terminal.Event) -> tui.Action {
 priv fn toggle(mut a: App, p: Panel) { if a.panel == p { close_panel(mut a) } else { open_panel(mut a, p) } }
 
 /// Asks for the next blank, or starts the query when all are filled in.
+// A query with blanks goes in a circle: this asks for one, `answer` stores it and calls this again,
+// until no blank is left and `launch` runs the query.
 priv fn ask_blank(mut a: App) {
     let .Some(f) = a.filling.clone() else { return }
     if f.at < f.names.len() {
@@ -129,6 +141,7 @@ priv fn ask_import(mut a: App) {
 
 /// While typing what rows must contain, narrows them at once if they are all here.
 priv fn narrow(mut a: App) {
+    // A copy, because `a` is about to be changed while `ask` is still being read.
     let .Some(ask) = a.ask.clone() else { return }
     if ask.kind is .Rows && !a.grid.needs_server(a.grid.sort) {
         let sort = a.grid.sort
@@ -278,6 +291,7 @@ priv fn open_json(mut a: App) {
 pub fn json_shown(a: App) -> Vec<u64> {
     let out: Vec<u64> = []
     let i: u64 = 0
+    // Each line knows where its own part ends, so a folded one can be stepped over in one go.
     while i < a.json.len() {
         out.push(i)
         i = if a.json_folded.contains(i) { a.json[i].end } else { i + 1 }
@@ -405,6 +419,8 @@ priv fn map_key(mut a: App, ev: terminal.Event) -> bool {
 }
 
 /// Asks for the list on screen again when it is two seconds old. Called for every frame.
+// No separate timer is needed. The screen draws itself ten times a second while it is open, and each time this
+// looks at the clock. `a.looking` prevents asking twice when the server is slow.
 pub fn keep_looking(mut a: App) {
     if !(a.panel is .Activity) || a.looking { return }
     if a.looked_ns != 0 && a.now_ns < a.looked_ns + 2_000_000_000 { return }
@@ -521,6 +537,7 @@ priv fn panel_key(mut a: App, ev: terminal.Event) -> tui.Action {
         close_panel(mut a)
         return .Redraw
     }
+    // Each panel says whether it knew the key. If not, it may still be one that moves the selection.
     let done = match a.panel {
         .Queries => queries_key(mut a, ev),
         .Json => json_key(mut a, ev),
@@ -557,6 +574,9 @@ priv fn pick_panel(mut a: App, row: u64) {
 }
 
 /// Opens the selected cell for changes, if it can be told which row of which table it is.
+// Changing a cell has three steps, and only the last one touches the database: type the new value,
+// look at the SQL, and say `y`. `change_sql` in `grid.blood` writes that SQL and refuses if it is not
+// certain which row is meant.
 priv fn begin_change(mut a: App) {
     if a.read_only {
         say(mut a, "This connection is read-only. Switch that off in the list of connections (F9, then w).", true)

@@ -1,9 +1,21 @@
 /// How the screen is drawn.
+///
+/// [[draw]] at the end of the file is where it starts. It is called for every frame and describes the
+/// whole screen anew, from the state in [[App]]. The toolkit compares that with what is on the
+/// terminal, and only sends the differences.
+///
+/// `v` is the screen being described. `v.col { ... }` puts what is in the braces below each other,
+/// `v.row { ... }` side by side, and `v.text(...)` writes. `width: .Fill` takes all the room there is,
+/// and `.fixed(1)` exactly that much. Sizes are in cells, the boxes one letter fits in.
+///
+/// `v.text` is for our own words. Anything that comes from outside, such as names and values from a
+/// database, goes through `v.text_untrusted`, which removes codes that could control the terminal.
 namespace blood_pg
 
 priv const SIDE_WIDTH: u16 = 30
 priv const PAD: u8 = 1
 
+// `_` in a `match` stands for all other cases.
 priv fn tone_pen(th: tui.Theme, tone: syntax.Tone) -> Option<tui.InkPen> {
     match tone {
         .Keyword => .Some(th.accent),
@@ -34,6 +46,7 @@ priv fn highlight(sql: str, mut v: tui.View<Msg>) {
     }
 }
 
+// `a: App` without `mut`: drawing the header can look at the state, but not change it.
 priv fn draw_header(a: App, wide: bool, mut v: tui.View<Msg>) {
     let th = v.theme()
     v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(PAD)) { v =>
@@ -57,6 +70,7 @@ priv fn kind_mark(kind: str) -> str {
 priv fn draw_side(a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     let on_pane = a.pane is .Tables
+    // Inside the braces, `{ mut v =>` names the box that is being filled. It hides the `v` outside.
     v.col_keyed("side", width: .fixed(SIDE_WIDTH), height: .Fill, border: .Rounded, border_color: if on_pane { th.border_focus } else { th.border }, clip: true) { mut v =>
         if a.filtering || !a.filter.is_empty() {
             v.text_untrusted("/${a.filter}${if a.filtering { "▏" } else { "" }}", width: .Fill, height: .fixed(1), foreground: th.accent.foreground, cut: .Left)
@@ -83,6 +97,7 @@ priv fn draw_side(a: App, mut v: tui.View<Msg>) {
                         },
                     }
                 }
+                // A click sends this message, which arrives in `update` like those from the database.
                 v.on_click(.PickSide(i))
             }
         }
@@ -161,6 +176,7 @@ priv fn draw_editor(mut a: App, width: u16, height: u16, mut v: tui.View<Msg>) {
 }
 
 /// The columns to draw in `room` cells, each with its width. The last one may be cut short.
+// A result can be wider than the screen. This works out which columns fit, starting with `g.left`.
 priv fn shown_columns(mut g: Grid, room: u64) -> Vec<(u64, u16)> {
     let out: Vec<(u64, u16)> = []
     if g.columns.is_empty() { return out }
@@ -214,6 +230,7 @@ priv fn draw_grid(mut g: Grid, rows: u64, on_pane: bool, watched: bool, room: u6
 }
 
 /// `text` cut into lines at most `width` cells wide.
+// `replace` below takes out the finished line and leaves an empty text to go on with.
 pub fn wrap(text: str, width: u64) -> Vec<str> {
     let out: Vec<str> = []
     for line in text.lines() {
@@ -347,6 +364,7 @@ priv fn draw_status(a: App, lines: u16, mut v: tui.View<Msg>) {
     }
 }
 
+// The keys in the last line. The questions come first, because they get the keys first as well.
 priv fn hints(a: App) -> Vec<tui.kit.KeyHint> {
     if a.filtering {
         return [tui.kit.KeyHint { key: "enter", label: "keep" }, tui.kit.KeyHint { key: "esc", label: "clear" }]
@@ -401,6 +419,7 @@ pub fn draw(mut a: App, mut v: tui.View<Msg>) {
     a.now_ns = v.now()
     let cols = v.width()
     let rows = v.height().to_u64()
+    // First it is decided how much room everything gets, and then it is drawn from top to bottom.
     // An error may need a few lines for its detail and hint.
     let status = if a.failed { std.num.clamp(a.note.lines().len(), 1, 4) } else { 1 }
     let strip: u64 = if a.tabs.len() > 1 && rows > status + 8 { 1 } else { 0 }

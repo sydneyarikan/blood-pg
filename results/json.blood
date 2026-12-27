@@ -1,4 +1,8 @@
 /// Reads JSON into a flat list of lines, which is easy to search, fold and draw.
+///
+/// JSON is a tree, but here it becomes a list in which each line knows its depth, and where the part
+/// that belongs to it ends. To skip a value with everything in it, go to its `end`. Besides showing
+/// JSON, this also reads query plans and what Docker prints.
 namespace blood_pg
 
 pub struct JsonLine {
@@ -17,6 +21,8 @@ pub struct JsonLine {
     pub to: u64 = 0
 }
 
+// This function calls itself for each value inside another one, with `depth + 1`. The line is added
+// before what is in it is read, so its `end` and `count` are filled in afterwards.
 priv fn add_json(mut p: std.json.Pull, mut out: Vec<JsonLine>, depth: u64, key: str) fails { std.json.Bad } {
     let kind = p.peek_kind()?
     let at = out.len()
@@ -47,6 +53,7 @@ priv fn add_json(mut p: std.json.Pull, mut out: Vec<JsonLine>, depth: u64, key: 
 }
 
 /// The lines of `text`, the whole value first, or `None` when it is not JSON.
+// Any failure while reading leads to `catch`, and the answer is `.None`: not JSON.
 pub fn read_json(text: str) -> Option<Vec<JsonLine>> {
     try {
         let source = std.bytes.of_str(text)

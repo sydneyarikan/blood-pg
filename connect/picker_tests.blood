@@ -1,3 +1,7 @@
+/// Tests for the list of connections.
+///
+/// A `test "..." { ... }` block runs with `blood test`, and fails when an `assert` in it is false. The
+/// name says what should be true. `tap` presses a key, just as the terminal would report it.
 namespace blood_pg
 
 priv fn tap(mut p: Picker, code: u32, mods: u8 = 0) -> tui.Action {

@@ -1,4 +1,8 @@
 /// A result on screen, and what can be made of it: other orders, copies and new queries.
+///
+/// The rows themselves are never reordered or removed. `view` is a list of row numbers, and sorting
+/// and searching only change that list, so going back to the original order is easy. `g.rows[r]` is
+/// row `r`, and `g.rows[r][c]` the cell in column `c` of it.
 namespace blood_pg
 
 pub struct Grid {
@@ -27,6 +31,7 @@ pub struct Grid {
 }
 
 /// The row that is selected, counted as in `rows`.
+// `fn Grid.at(g: Grid)` is a method: it is called as `grid.at()`.
 pub fn Grid.at(g: Grid) -> Option<u64> { if g.table.selected < g.view.len() { .Some(g.view[g.table.selected]) } else { .None } }
 
 pub fn Grid.cell(g: Grid) -> Option<str> {
@@ -52,10 +57,12 @@ pub fn Grid.needs_server(g: Grid, sort: Option<(u64, bool)>) -> bool {
 
 priv fn compare_cells(x: str, y: str, numeric: bool) -> std.Ordering {
     if numeric {
+        // Values arrive as text, so 10 would come before 9. `try` gives `.None` if it is no number.
         let a: Option<f64> = try std.num.parse_f64(x)
         let b: Option<f64> = try std.num.parse_f64(y)
         // NaN counts as larger than any number.
         if a is .Some(p) { if b is .Some(q) {
+            // `q != q` looks odd, but NaN is the one number that is not equal to itself.
             if p < q || (q != q && p == p) { return .Less }
             if p > q || (p != p && q == q) { return .Greater }
             // Too many digits to tell apart as numbers.
@@ -79,6 +86,7 @@ pub fn arrange(mut g: Grid) {
     }
     if g.sort is .Some((column, down)) {
         let numeric = g.columns[column].numeric
+        // The block compares two rows, by value first. Rows with the same value keep their order.
         order.sort_by { a, b =>
             let x = g.rows[a][column].clone()
             let y = g.rows[b][column].clone()
@@ -96,6 +104,8 @@ pub fn arrange(mut g: Grid) {
 }
 
 /// `base` as a query that sorts and searches all of its rows.
+// When not all rows are here, sorting them would give a wrong answer. So the query is run again,
+// wrapped in another one that sorts or searches on the server.
 pub fn arranged_sql(base: str, sort: Option<(u64, bool)>, find: str) -> str {
     if sort is .None && find.is_empty() { return base.clone() }
     // On lines of their own, so that a comment at the end of `base` does not swallow the bracket.
@@ -118,6 +128,7 @@ priv fn only_table(g: Grid) -> u32 {
 
 priv fn full_name(o: Object) -> str { "${quoted(o.schema)}.${quoted(o.name)}" }
 
+// The three `row_as_...` functions write a row in the forms that `c` in the results offers.
 /// A row with tabs between its values, as spreadsheets take it.
 pub fn row_as_text(row: Vec<Option<str>>) -> str {
     let out: Vec<str> = []
@@ -183,6 +194,9 @@ priv fn place_of(g: Grid, table: u32, number: u64) -> Result<u64, bool> {
 }
 
 /// A query for the row that the selected cell refers to, and a title for it.
+// PostgreSQL tells for each column which table it comes from, and the catalog knows the foreign keys.
+// Together they lead from a cell to the row it refers to. The result is the SQL and a title, or a
+// sentence that says why it cannot be done.
 pub fn follow_sql(cat: Catalog, g: Grid) -> Result<(str, str), str> {
     let .Some(r) = g.at() else { return .Err("There is no row to follow") }
     let c = g.columns[g.column]
@@ -215,6 +229,8 @@ pub fn follow_sql(cat: Catalog, g: Grid) -> Result<(str, str), str> {
 
 /// An `UPDATE` that changes the selected cell to `value`, and nothing else. It finds the row by
 /// its primary key and only if the cell still holds what the screen shows.
+// This is written to be careful rather than clever: each line that returns `.Err` is a case where the
+// wrong row could be changed. `change_row` in `db.blood` then also checks that exactly one row changed.
 pub fn change_sql(cat: Catalog, g: Grid, value: Option<str>) -> Result<str, str> {
     let .Some(r) = g.at() else { return .Err("There is no row to change") }
     let c = g.columns[g.column]

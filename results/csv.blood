@@ -8,6 +8,7 @@ priv fn needs_quotes(text: str) -> bool {
 }
 
 /// Adds one line to `out`.
+// `Bytes` collects the output, and is reused for each page of rows, which is faster than new texts.
 pub fn push_csv(mut out: std.bytes.Bytes, row: Vec<Option<str>>) {
     for i in 0..row.len() {
         if i > 0 { out.push_str(",") }
@@ -40,6 +41,7 @@ pub fn csv_header(head: [u8]) -> Option<(Vec<str>, u8)> {
     let from: u64 = 0
     // Some programs put an invisible mark at the start.
     if head.len() >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF { from = 3 }
+    // A line break inside quotes belongs to the value, so the first line may go on after it.
     let quoted = false
     let end: Option<u64> = .None
     let commas: u64 = 0
@@ -58,6 +60,7 @@ pub fn csv_header(head: [u8]) -> Option<(Vec<str>, u8)> {
         if b == '\t' { tabs += 1 }
     }
     let .Some(stop) = end else { return .None }
+    // A guess from what the first line has most of. Spreadsheets in many countries write `;`.
     let between: u8 = if commas > 0 || (semicolons == 0 && tabs == 0) { ',' } else if semicolons >= tabs { ';' } else { '\t' }
     let text = std.text.from_utf8_slice(head[from..stop]) ?? ""
     let line = if text.ends_with("\r") { text[..text.len() - 1].clone() } else { text }
@@ -88,6 +91,7 @@ pub fn csv_header(head: [u8]) -> Option<(Vec<str>, u8)> {
 }
 
 /// The statement that takes a CSV file with these columns into `table`, or why it cannot.
+// Columns are matched by name, so their order in the file does not matter.
 pub fn import_sql(table: Object, columns: Vec<str>, between: u8) -> Result<str, str> {
     let names: Vec<str> = []
     let unknown: Vec<str> = []

@@ -1,3 +1,7 @@
+/// Tests for completion.
+///
+/// A `test "..." { ... }` block runs with `blood test`, and fails when an `assert` in it is false. The
+/// name says what should be true. They use a small made-up catalog, so no server is needed.
 namespace blood_pg
 
 priv fn shop_catalog() -> Catalog {

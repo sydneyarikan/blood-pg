@@ -1,4 +1,7 @@
 /// Reads the plan that `EXPLAIN (FORMAT JSON)` prints, and finds out where the time went.
+///
+/// A plan is a tree of steps, and each one's time includes the steps below it. What the user wants to
+/// know is where the time really went, so `add_step` subtracts the time of the steps below.
 namespace blood_pg
 
 pub struct Step {
@@ -25,6 +28,7 @@ pub struct Plan {
 
 priv fn number(j: Vec<JsonLine>, at: u64, key: str) -> f64 { std.num.parse_f64(json_text(j, at, [key.clone()])) ?? 0.0 }
 
+// PostgreSQL tells much more about each step. These are the parts that help to understand it.
 priv const DETAILS: [str; 18] = [
     "Index Cond", "Recheck Cond", "Hash Cond", "Merge Cond", "Join Filter", "Filter", "Rows Removed by Filter", "Rows Removed by Join Filter", "Rows Removed by Index Recheck",
     "Sort Key", "Group Key", "Sort Method", "Sort Space Used", "Sort Space Type", "Heap Fetches", "Workers Launched", "Shared Hit Blocks", "Shared Read Blocks",
@@ -66,6 +70,7 @@ priv fn add_step(j: Vec<JsonLine>, at: u64, depth: u64, workers: f64, ran: bool,
     let below = 0.0
     if json_child(j, at, "Plans") is .Some(plans) {
         let launched = number(j, at, "Workers Launched")
+        // The function calls itself for each step below, and gets back how long that one took.
         for child in json_children(j, plans) { below = below + add_step(j, child, depth + 1, workers * (launched + 1.0), ran, mut out) }
     }
     out[me].own = if whole > below { whole - below } else { 0.0 }
@@ -87,6 +92,7 @@ pub fn read_plan(text: str) -> Option<Plan> {
 /// Whether the planner was wrong about the number of rows by ten times or more.
 pub fn Step.surprising(s: Step) -> bool {
     if s.loops == 0.0 { return false }
+    // Counting less than one row as one keeps "0 instead of 3 rows" from being an alarm.
     let real = if s.rows < 1.0 { 1.0 } else { s.rows }
     let guess = if s.planned < 1.0 { 1.0 } else { s.planned }
     real >= guess * 10.0 || guess >= real * 10.0

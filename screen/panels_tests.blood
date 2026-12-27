@@ -1,4 +1,7 @@
 /// Tests for tabs, prompts and panels.
+///
+/// A `test "..." { ... }` block runs with `blood test`, and fails when an `assert` in it is false. The
+/// name says what should be true. They press keys and then look at the state, or at the lines of a drawing.
 namespace blood_pg
 
 /// Row `y` as plain text.

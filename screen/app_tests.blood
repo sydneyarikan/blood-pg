@@ -1,3 +1,8 @@
+/// Tests for the database screen: keys, messages and results.
+///
+/// A `test "..." { ... }` block runs with `blood test`, and fails when an `assert` in it is false. The
+/// name says what should be true. `sample` pretends that a server has answered, by handing in the messages it would
+/// have caused.
 namespace blood_pg
 
 priv fn sample() -> App {
