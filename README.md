@@ -55,16 +55,15 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 
 ## How it works
 
-- `sql.blood` decides whether a text is a single query that can be paged.
-- `db.blood` runs jobs on a background task and sends the outcome to the screen.
-- `saved.blood` stores connections, and `picker.blood` is the list and its form.
-- `catalog.blood` reads what the database contains, and `completion.blood` decides what to suggest.
-- `history.blood` keeps past queries, and `csv.blood` writes CSV.
-- `app.blood` holds the state and reacts to keys. It never touches the network, so tests need no server.
-- `panels.blood` holds the questions and panels, with `plan.blood`, `chart.blood`, `map.blood` and `json.blood` for what they show.
-- `grid.blood` sorts, copies, follows and changes results.
-- `discover.blood` finds containers and compose files.
-- `view.blood` and `panels_view.blood` draw, and `main.blood` connects the parts.
+`main.blood` connects the parts, which are in these folders. Tests are beside the code they check.
+
+| Folder | What is in it |
+|---|---|
+| `connect/` | the list of connections, and finding containers and compose files |
+| `server/` | talking to PostgreSQL in the background, understanding SQL text, and reading what a database contains |
+| `screen/` | the state of the main screen, its keys, panels, completion and drawing. It never touches the network, so tests need no server |
+| `results/` | what can be done with a result: sorting, copying, changing, CSV, JSON, plans, charts and the map |
+| `storage/` | the files it keeps: saved connections, history and kept queries |
 
 ## Completion
 
