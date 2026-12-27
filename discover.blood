@@ -1,0 +1,430 @@
+/// Finds PostgreSQL in Docker: the containers there are, and the services that compose files in
+/// the home folder describe. Passwords found on the way stay in memory.
+namespace blood_pg
+
+@derive(Copy, Eq, Show)
+pub enum FoundState {
+    Running
+    Stopped
+    /// Described by a compose file, but there is no container yet.
+    Missing
+}
+
+@derive(Eq)
+pub struct Found {
+    /// `project/service`, or the container's name.
+    pub name: str
+    pub state: FoundState
+    pub host: str = "127.0.0.1"
+    pub port: u64 = 5432
+    pub user: str = "postgres"
+    pub password: str = ""
+    pub database: str = "postgres"
+    pub image: str = ""
+    pub container: str = ""
+    /// The container's own name, for `docker start`.
+    pub label: str = ""
+    /// The compose project's folder and service, and the file when it has an unusual name.
+    pub dir: str = ""
+    pub service: str = ""
+    pub file: str = ""
+    /// Why it cannot be used.
+    pub problem: str = ""
+}
+
+/// Running ones first, then by name, which keeps projects together.
+pub fn in_order(move all: Vec<Found>) -> Vec<Found> {
+    all.sort_by { x, y =>
+        let first = if x.state is .Running { 0u64 } else { 1 }
+        let second = if y.state is .Running { 0u64 } else { 1 }
+        match first.cmp(second) { .Equal => x.name.cmp(y.name), other => other }
+    }
+    all
+}
+
+/// How to run `docker`. The environment is read once, on the main thread, because background
+/// tasks may not.
+pub struct Docker {
+    pub program: str
+    pub env: Vec<str>
+    pub home: str
+}
+
+pub enum Errand {
+    Search
+    /// Start this one and wait until it answers.
+    Start(Found)
+}
+
+/// Finds `docker`, or `podman`, which answers the same commands.
+pub fn find_docker() -> Option<Docker> needs { std.sys.Env, std.sys.Fs } {
+    let program = match std.sys.which("docker", .BinaryOnly) {
+        .Some(path) => path.clone(),
+        .None => match std.sys.which("podman", .BinaryOnly) { .Some(path) => path.clone(), .None => return .None },
+    }
+    let env: Vec<str> = []
+    for entry in std.sys.Env.vars() { env.push("${entry.0}=${entry.1}") }
+    .Some(Docker { program, env, home: std.sys.Env.var("HOME") ?? "" })
+}
+
+priv fn docker_command(d: Docker, dir: str, args: Vec<str>, seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(d.program)
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(d.env.clone())
+    cmd.timeout_ns = seconds * 1_000_000_000
+    cmd
+}
+
+/// Why `docker` failed: warnings come first, and the last line says what stopped it.
+priv fn complaint(stderr: str) -> str {
+    let why = "docker failed"
+    for line in stderr.lines() { if !line.trim().is_empty() { why = line.trim() } }
+    why
+}
+
+/// Runs a `docker` command that changes something, and so is never cut short by leaving the list.
+priv fn order_docker(d: Docker, dir: str, args: Vec<str>, seconds: u64) -> Result<str, str> needs { std.sys.Process } {
+    try { .Ok(std.sys.Process.run(docker_command(d, dir, args, seconds))?.stdout) } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot run ${d.program}: $kind"),
+        std.sys.Nonzero { output } => .Err(complaint(output.stderr)),
+    }
+}
+
+/// Runs a `docker` command that only reads, and returns what it printed, or what went wrong.
+/// Gives up at once when `stop` is set, so that leaving the list never waits for a slow Docker.
+priv fn ask_docker(d: Docker, dir: str, args: Vec<str>, seconds: u64, stop: std.sync.Atomic<bool>) -> Result<str, str> needs { std.sys.Process } {
+    let child = try { std.sys.spawn_stdin(docker_command(d, dir, args, seconds))? } catch { std.sys.IoError { kind, .. } => return .Err("cannot run ${d.program}: $kind") }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let started = std.perf.now_ns()
+    while true {
+        if stop.load(.Acquire) {
+            child.abort()
+            return .Err("stopped waiting")
+        }
+        let end = try { child.read_within(mut out, 50_000_000)? == 0 } catch {
+            std.sys.IoError { kind, .. } => {
+                // Nothing to read yet, unless its time is up.
+                if !(kind is .TimedOut) || std.perf.now_ns() - started >= seconds * 1_000_000_000 {
+                    child.abort()
+                    return .Err("cannot run ${d.program}: $kind")
+                }
+                false
+            },
+        }
+        if end { break }
+    }
+    try {
+        let last = child.close()?
+        let bytes: Vec<u8> = []
+        for b in out.view_of() { bytes.push(b) }
+        if last.status is .Code(0) { .Ok(std.sys.decode_utf8_lossy(bytes)) } else { .Err(complaint(last.stderr)) }
+    } catch { std.sys.IoError { kind, .. } => .Err("cannot run ${d.program}: $kind") }
+}
+
+priv fn in_env(env: Map<str, str>, names: Vec<str>) -> str {
+    for name in names { if env.lookup(name) is .Some(value) { if !value.is_empty() { return value.clone() } } }
+    ""
+}
+
+/// Whether this is a PostgreSQL server, and not a program that merely uses one.
+priv fn is_postgres(image: str, env: Map<str, str>, port_known: bool) -> bool {
+    let name = image.lower()
+    if (try name.rfind("/")).ok() is .Some(slash) { name = name[slash + 1..].clone() }
+    if name.contains("exporter") || name.contains("pgadmin") || name.contains("bouncer") { return false }
+    for word in ["postgres", "postgis", "timescale", "pgvector", "pgvecto", "paradedb"] { if name.contains(word) { return true } }
+    // An image built by the project itself still inherits this from the official one.
+    port_known && (env.contains_str("PGDATA") || env.contains_str("PG_MAJOR"))
+}
+
+/// Fills in what the official image's variables, or Bitnami's, say about signing in.
+priv fn sign_in(mut f: Found, env: Map<str, str>) {
+    let user = in_env(env, ["POSTGRES_USER", "POSTGRESQL_USERNAME", "POSTGRESQL_USER"])
+    if !user.is_empty() { f.user = user }
+    let database = in_env(env, ["POSTGRES_DB", "POSTGRESQL_DATABASE"])
+    f.database = if database.is_empty() { f.user.clone() } else { database }
+    f.password = in_env(env, ["POSTGRES_PASSWORD", "POSTGRESQL_PASSWORD"])
+}
+
+/// The address to reach a port that Docker published on `ip`.
+priv fn reachable(ip: str) -> str { if ip.is_empty() || ip == "0.0.0.0" || ip == "::" || ip == "::1" { "127.0.0.1" } else { ip.clone() } }
+
+/// Reads the output of `docker inspect`. `secrets` lists, for each container whose password is in
+/// a file, which one it is and where that file is on this computer.
+pub fn read_containers(text: str, mut secrets: Vec<(u64, str)>) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let .Some(j) = read_json(text) else { return out }
+    if j.is_empty() { return out }
+    for c in json_children(j, 0) {
+        let env: Map<str, str> = Map.new()
+        if json_find(j, c, ["Config", "Env"]) is .Some(list) {
+            for i in json_children(j, list) {
+                if (try j[i].text.find("=")).ok() is .Some(eq) { env.insert(j[i].text[..eq].clone(), j[i].text[eq + 1..].clone()) }
+            }
+        }
+        let inner = in_env(env, ["PGPORT", "POSTGRESQL_PORT_NUMBER"])
+        if inner.is_empty() { inner = "5432" }
+        let exposed = json_find(j, c, ["Config", "ExposedPorts", "$inner/tcp"]) is .Some(_)
+        let image = json_text(j, c, ["Config", "Image"])
+        if !is_postgres(image, env, exposed) { continue }
+        let running = json_text(j, c, ["State", "Running"]) == "true"
+        let label = json_text(j, c, ["Name"]).replace("/", "")
+        let f = Found { name: label.clone(), label, state: if running { .Running } else { .Stopped }, image, container: json_text(j, c, ["Id"]) }
+        let project = json_text(j, c, ["Config", "Labels", "com.docker.compose.project"])
+        f.service = json_text(j, c, ["Config", "Labels", "com.docker.compose.service"])
+        f.dir = json_text(j, c, ["Config", "Labels", "com.docker.compose.project.working_dir"])
+        if !project.is_empty() && !f.service.is_empty() { f.name = "$project/${f.service}" }
+        sign_in(mut f, env)
+        // A stopped container has no ports, only the wish for them.
+        let ports = if running { json_find(j, c, ["NetworkSettings", "Ports", "$inner/tcp"]) } else { json_find(j, c, ["HostConfig", "PortBindings", "$inner/tcp"]) }
+        let published = false
+        if ports is .Some(list) {
+            for b in json_children(j, list) {
+                let port = std.num.parse_u64(json_text(j, b, ["HostPort"])) ?? 0
+                if port == 0 || published { continue }
+                f.host = reachable(json_text(j, b, ["HostIp"]))
+                f.port = port
+                published = true
+            }
+        }
+        if !published && running {
+            // On Linux the container's own address works too.
+            f.port = std.num.parse_u64(inner) ?? 5432
+            f.host = ""
+            if json_find(j, c, ["NetworkSettings", "Networks"]) is .Some(list) {
+                for n in json_children(j, list) { if f.host.is_empty() { f.host = json_text(j, n, ["IPAddress"]) } }
+            }
+            if f.host.is_empty() { f.problem = "it publishes no port and has no address of its own" }
+        }
+        let file = in_env(env, ["POSTGRES_PASSWORD_FILE", "POSTGRESQL_PASSWORD_FILE"])
+        if f.password.is_empty() && !file.is_empty() {
+            if json_find(j, c, ["Mounts"]) is .Some(list) {
+                for m in json_children(j, list) {
+                    if json_text(j, m, ["Destination"]) == file { secrets.push((out.len(), json_text(j, m, ["Source"]))) }
+                }
+            }
+        }
+        out.push(move f)
+    }
+    out
+}
+
+/// Reads the output of `docker compose config --format json` for the project in `dir`.
+pub fn read_compose(text: str, dir: str, file: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let .Some(j) = read_json(text) else { return out }
+    let .Some(services) = json_child(j, 0, "services") else { return out }
+    for s in json_children(j, services) {
+        let env: Map<str, str> = Map.new()
+        if json_child(j, s, "environment") is .Some(list) {
+            for i in json_children(j, list) { env.insert(j[i].key.clone(), if j[i].kind is .Null { "" } else { j[i].text.clone() }) }
+        }
+        let image = json_text(j, s, ["image"])
+        let f = Found { name: "${json_text(j, 0, ["name"])}/${j[s].key}", state: .Missing, image: image.clone(), dir: dir.clone(), service: j[s].key.clone(), file: file.clone() }
+        let known = false
+        if json_child(j, s, "ports") is .Some(list) {
+            for p in json_children(j, list) {
+                if json_text(j, p, ["target"]) != "5432" || known { continue }
+                known = true
+                f.host = reachable(json_text(j, p, ["host_ip"]))
+                f.port = std.num.parse_u64(json_text(j, p, ["published"])) ?? 5432
+            }
+        }
+        // A service without an image is built here, so go by the variables the server image reads.
+        let built = image.is_empty() && known && env.contains_str("POSTGRES_PASSWORD")
+        if !built && !is_postgres(image, env, known) { continue }
+        sign_in(mut f, env)
+        out.push(move f)
+    }
+    out
+}
+
+/// Whether `f` is where `s` connects to.
+pub fn same_place(s: Saved, f: Found) -> bool {
+    let local = s.host == "localhost" && f.host == "127.0.0.1"
+    (s.host == f.host || local) && s.port == f.port && s.user == f.user && s.database == f.database
+}
+
+/// `f` as a connection that can be opened or saved.
+pub fn as_saved(f: Found, read_only: bool) -> Saved {
+    Saved { name: f.name.clone(), host: f.host.clone(), port: f.port, user: f.user.clone(), database: f.database.clone(), password: f.password.clone(), read_only }
+}
+
+/// All PostgreSQL containers, running or not.
+pub fn list_containers(d: Docker, stop: std.sync.Atomic<bool>) -> Result<Vec<Found>, str> needs { std.sys.Process, std.sys.Fs } {
+    let ids: Vec<str> = ["inspect"]
+    match ask_docker(d, "", ["ps", "-aq", "--no-trunc"], 20, stop) {
+        .Err(why) => return .Err(why.clone()),
+        .Ok(text) => for line in text.lines() { if !line.trim().is_empty() { ids.push(line.trim()) } },
+    }
+    if ids.len() == 1 { return .Ok([]) }
+    match ask_docker(d, "", ids, 20, stop) {
+        .Err(why) => .Err(why.clone()),
+        .Ok(text) => {
+            let secrets: Vec<(u64, str)> = []
+            let out = read_containers(text, mut secrets)
+            for (i, path) in secrets {
+                let value: Option<str> = try std.sys.Fs.read_text(path)
+                match value {
+                    .Some(text) => out[i].password = text.replace("\n", "").replace("\r", ""),
+                    .None => out[i].problem = "its password is in $path, which cannot be read; press s to save it with the password",
+                }
+            }
+            .Ok(out)
+        },
+    }
+}
+
+priv fn is_compose(name: str) -> bool {
+    (name.starts_with("compose") || name.starts_with("docker-compose")) && (name.ends_with(".yml") || name.ends_with(".yaml"))
+}
+
+/// Folders that hold other people's code or no projects at all.
+priv fn skipped(dir: str, name: str, hidden: bool) -> bool {
+    if (hidden || name.starts_with(".")) && name != ".devcontainer" && name != ".docker" { return true }
+    if dir.ends_with("/go") && name == "pkg" { return true }
+    for other in ["node_modules", "vendor", "target", "venv", "__pycache__", "site-packages", "snap"] { if name == other { return true } }
+    false
+}
+
+/// The most folders one search looks into, so that it always ends.
+priv const MOST_FOLDERS: u64 = 300_000
+
+/// The compose files under `home` that mention PostgreSQL, as a folder and a file name. The name
+/// is empty when Docker finds the file by itself.
+pub fn find_compose(home: str, stop: std.sync.Atomic<bool>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let todo: Vec<str> = [home.clone()]
+    let seen: u64 = 0
+    while !todo.is_empty() && seen < MOST_FOLDERS && !stop.load(.Acquire) {
+        let .Some(dir) = (try todo.pop()).ok() else { break }
+        seen += 1
+        // A folder that cannot be read is left out, like one that is not there.
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        let usual = false
+        let files: Vec<str> = []
+        for e in entries {
+            // Links are not followed, so the search cannot go round in circles.
+            if e.kind is .Dir {
+                if !skipped(dir, e.name, e.hidden) { todo.push(std.path.join(dir, e.name)) }
+            } else if e.kind is .File && is_compose(e.name) {
+                let bytes = try { std.sys.Fs.read_text(std.path.join(dir, e.name))? } catch { _ => continue }
+                let text = bytes.lower()
+                if !text.contains("postg") && !text.contains("timescale") && !text.contains("pgvect") && !text.contains("paradedb") { continue }
+                for name in ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"] { if e.name == name { usual = true } }
+                files.push(e.name.clone())
+            }
+        }
+        // Next to a main file, the others only change parts of it.
+        if usual { out.push((dir, "")) } else { for name in files { out.push((dir.clone(), name.clone())) } }
+    }
+    out
+}
+
+priv fn compose_args(file: str, rest: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["compose"]
+    if !file.is_empty() {
+        args.push("-f")
+        args.push(file.clone())
+    }
+    for r in rest { args.push(r.clone()) }
+    args
+}
+
+/// The other databases in the server that `f` is.
+priv fn other_databases(f: Found) -> Vec<Found>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let out: Vec<Found> = []
+    try {
+        let conn = pg.connect(found_config(f))?
+        defer conn.close()
+        for result in conn.simple_query("SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND datname <> 'postgres' ORDER BY 1")? {
+            for row in to_rows(result.rows) {
+                let name = row[0].clone() ?? ""
+                if name == f.database { continue }
+                let other = f.clone()
+                other.name = "${f.name}/$name"
+                other.database = name
+                out.push(move other)
+            }
+        }
+        out
+    } catch { _ => [] }
+}
+
+priv fn found_config(f: Found) -> pg.Config {
+    pg.Config { host: f.host.clone(), port: f.port.to_u16(), user: f.user.clone(), password: f.password.clone(), database: f.database.clone(), application_name: "blood-pg", connect_timeout_ms: 3000 }
+}
+
+/// Starts `f`, and returns it as it is once it accepts connections.
+priv fn start_found(d: Docker, f: Found, stop: std.sync.Atomic<bool>) -> Result<Found, str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    // Creating one may have to download its image first.
+    let ran = if f.state is .Missing { order_docker(d, f.dir, compose_args(f.file, ["up", "-d", f.service.clone()]), 600) } else { order_docker(d, "", ["start", f.container.clone()], 60) }
+    if ran is .Err(why) { return .Err(why.clone()) }
+    let last = "it did not start"
+    for _i in 0..60u64 {
+        if stop.load(.Acquire) { return .Err("stopped waiting") }
+        // Looked up again each time, because the address is only known once it runs.
+        match list_containers(d, stop) {
+            .Err(why) => last = why.clone(),
+            .Ok(all) => for c in all {
+                let same = if f.container.is_empty() { c.dir == f.dir && c.service == f.service } else { c.container == f.container }
+                if !same || !(c.state is .Running) { continue }
+                let answered: Option<str> = try {
+                    let conn = pg.connect(found_config(c))?
+                    conn.close()
+                    .None
+                } catch { e => Option.Some(explain(e, "", std.u64.MAX)) }
+                match answered { .None => return .Ok(c.clone()), .Some(why) => last = why.clone() }
+                // Waiting does not help against a wrong password.
+                if last.contains("28P01") || last.contains("28000") || last.contains("3D000") { return .Err(last) }
+            },
+        }
+        // Leaving the list ends the wait.
+        if (try std.tasks.sleep(std.time.millis(500))).is_err() { return .Err("stopped waiting") }
+    }
+    .Err("it started, but does not answer: $last")
+}
+
+/// Finds and starts databases in the background while the list is on screen.
+pub fn serve_errands(d: Docker, errands: std.sync.Channel<Errand>, stop: std.sync.Atomic<bool>, news: std.sync.Channel<PickMsg>, waker: terminal.Waker)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    while (try errands.recv()).ok() is .Some(errand) {
+        match errand {
+            .Start(f) => {
+                let _ = news.send(match start_found(d, f, stop) { .Ok(now) => PickMsg.Started(now.clone()), .Err(why) => PickMsg.NotStarted("Cannot start ${f.name}: $why") })
+            },
+            .Search => {
+                let all: Vec<Found> = []
+                let problem = ""
+                match list_containers(d, stop) { .Ok(list) => all = list.clone(), .Err(why) => problem = why.clone() }
+                // Shown at once, because the rest can take a while.
+                let _ = news.send(.Found { list: in_order(all.clone()), done: false, problem: problem.clone() })
+                let _ = waker.wake()
+                let known = all.len()
+                for i in 0..known {
+                    if stop.load(.Acquire) { break }
+                    if all[i].state is .Running && all[i].problem.is_empty() { for other in other_databases(all[i]) { all.push(other.clone()) } }
+                }
+                for (dir, file) in find_compose(d.home, stop) {
+                    if stop.load(.Acquire) { break }
+                    match ask_docker(d, dir, compose_args(file, ["--profile", "*", "config", "--format", "json"]), 15, stop) {
+                        .Err(why) => all.push(Found { name: std.path.file_name(dir) ?? dir.clone(), state: .Missing, dir: dir.clone(), file: file.clone(), problem: why.clone() }),
+                        .Ok(text) => for f in read_compose(text, dir, file) {
+                            let there = false
+                            for c in all { if c.dir == f.dir && c.service == f.service { there = true } }
+                            if !there { all.push(f.clone()) }
+                        },
+                    }
+                }
+                let _ = news.send(.Found { list: in_order(move all), done: true, problem })
+            },
+        }
+        let _ = waker.wake()
+    }
+}

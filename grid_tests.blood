@@ -1,0 +1,135 @@
+/// Tests for statements, blanks and what can be made of a result.
+namespace blood_pg
+
+priv fn picked(marked: str) -> str {
+    let caret = marked.find("|") ?? 0
+    let sql = marked.replace("|", "")
+    match statement_at(sql, caret) { .Some(range) => sql[range.0..range.1].clone(), .None => "" }
+}
+
+test "the statement at the caret is found" {
+    assert picked("select 1; sel|ect 2; select 3") == "select 2;"
+    assert picked("select 1;| select 2") == "select 1;"
+    assert picked("select ';|', $$$$ ; $$$$ -- ; \n, 2; x") == "select ';', $$$$ ; $$$$ -- ; \n, 2;"
+    assert picked("select 1;\nselect 2;\n\n|") == "select 2;"
+    assert picked("|\n\nselect 1") == "select 1"
+    // On an empty line between two, neither is certain.
+    assert picked("select 1;\n|\ndelete from x;") == ""
+    assert picked("create function f() returns int begin atomic select 1; select case when true then 2 end; end; sel|ect 9") == "select 9"
+    assert picked("create rule r as on insert to t do (delete from a; de|lete from b); select 1") == "create rule r as on insert to t do (delete from a; delete from b);"
+    assert picked("begin; sel|ect 1; end;") == "select 1;"
+    assert picked("-- only a note|") == "" && picked("|") == ""
+}
+
+test "blanks are found where they count, and filled safely" {
+    let sql = "select {{id}}, '{{ day }}x', \"{{col}}\", E'{{id}}', '{{1,2},{3,4}}' -- {{no}}\nwhere $$$$ {{no}} $$$$ = ''"
+    let names: Vec<str> = []
+    for b in blanks(sql) { names.push(b.name.clone()) }
+    assert names == ["id", "day", "col", "id"]
+    let values: Map<str, str> = Map.new()
+    values.insert("id", "a'b\\")
+    values.insert("day", "it's")
+    values.insert("col", "x\"y")
+    assert fill_blanks(sql, values) == "select E'a''b\\\\', 'it''sx', \"x\"\"y\", E'a''b\\\\', '{{1,2},{3,4}}' -- {{no}}\nwhere $$$$ {{no}} $$$$ = ''"
+}
+
+priv fn shop_keys() -> Catalog {
+    let c = Catalog {}
+    let customers = Object.new(.Relation, "public", "customers", "table", true)
+    customers.oid = 10
+    customers.fields = [Field { name: "id", lower: "id", kind: "integer", number: 1 }, Field { name: "name", lower: "name", kind: "text", number: 2 }]
+    let orders = Object.new(.Relation, "public", "orders", "table", true)
+    orders.oid = 20
+    orders.fields = [Field { name: "id", lower: "id", kind: "integer", number: 1 }, Field { name: "customer_id", lower: "customer_id", kind: "integer", number: 2 }, Field { name: "note", lower: "note", kind: "text", number: 4 }]
+    c.add(move customers)
+    c.add(move orders)
+    c.links = [Link { from: 20, columns: [2], to: 10, targets: [1] }]
+    c.keys.insert(10, [1])
+    c.keys.insert(20, [1])
+    c
+}
+
+priv fn orders_grid() -> Grid {
+    let g = Grid {
+        columns: [
+            Column { name: "id", numeric: true, type_oid: pg.INT4, table: 20, number: 1 },
+            Column { name: "buyer", numeric: true, type_oid: pg.INT4, table: 20, number: 2 },
+            Column { name: "note", numeric: false, type_oid: pg.TEXT, table: 20, number: 4 },
+        ],
+        rows: [[.Some("9"), .Some("7"), .Some("it's")], [.Some("10"), .None, .None], [.Some("2"), .Some("5"), .Some("Apple")]],
+        base: "select * from orders",
+    }
+    arrange(mut g)
+    g
+}
+
+test "sorting knows numbers and puts NULL last" {
+    let g = orders_grid()
+    g.sort = .Some((0, false))
+    arrange(mut g)
+    assert g.view == [2u64, 0, 1]
+    g.sort = .Some((0, true))
+    arrange(mut g)
+    assert g.view == [1u64, 0, 2]
+    for down in [false, true] {
+        g.sort = .Some((2, down))
+        arrange(mut g)
+        assert g.view[2] == 1
+    }
+    g.find = "APP"
+    arrange(mut g)
+    assert g.view == [2u64] && g.at() == .Some(2)
+    assert compare_cells("12345678901234567891", "12345678901234567890", true) is .Greater
+    assert compare_cells("-12345678901234567891", "-12345678901234567890", true) is .Less
+}
+
+test "the server sorts what is not all here" {
+    let g = orders_grid()
+    assert !g.needs_server(.Some((2, false)))
+    g.columns[2].type_oid = pg.INTERVAL
+    assert g.needs_server(.Some((2, false)))
+    g.more = true
+    assert g.needs_server(.Some((0, false)))
+    assert arranged_sql("select 1 -- x", .Some((1, true)), "50%_'") == "SELECT * FROM (\nselect 1 -- x\n) AS blood_pg_rows\nWHERE blood_pg_rows::text ILIKE E'%50\\\\%\\\\_''%'\nORDER BY 2 DESC NULLS LAST"
+    assert arranged_sql("select 1", .None, "") == "select 1"
+}
+
+test "rows are copied as text, JSON and INSERT" {
+    let g = orders_grid()
+    assert row_as_text([.Some("a\tb"), .None, .Some("c\nd")]) == "a b\t\tc d"
+    assert row_as_json(g.columns, g.rows[0]) == "{\"id\": 9, \"buyer\": 7, \"note\": \"it's\"}"
+    assert row_as_json([Column { name: "a\"b", numeric: true }, Column { name: "j", numeric: false, type_oid: pg.JSONB }, Column { name: "b", numeric: false, type_oid: pg.BOOL }], [.Some("NaN"), .Some("[1]"), .Some("f")]) == "{\"a\\\"b\": \"NaN\", \"j\": [1], \"b\": false}"
+    assert row_as_insert(shop_keys(), g, g.rows[0]) == "INSERT INTO \"public\".\"orders\" (\"id\", \"customer_id\", \"note\") VALUES (9, 7, 'it''s');"
+    g.columns[1].table = 10
+    assert row_as_insert(shop_keys(), g, g.rows[1]) == "INSERT INTO table_name (\"id\", \"buyer\", \"note\") VALUES (10, NULL, NULL);"
+}
+
+test "a foreign key leads to its row" {
+    let g = orders_grid()
+    g.column = 1
+    assert follow_sql(shop_keys(), g) == .Ok(("SELECT * FROM \"public\".\"customers\" WHERE \"id\" = '7'", "public.customers"))
+    g.table.selected = 1
+    assert follow_sql(shop_keys(), g).is_err()
+    g.column = 2
+    assert follow_sql(shop_keys(), g) == .Err("note is not a foreign key")
+}
+
+test "a change names exactly one row, or is refused" {
+    let g = orders_grid()
+    g.column = 2
+    assert change_sql(shop_keys(), g, .Some("x\\'")) == .Ok("UPDATE \"public\".\"orders\"\nSET \"note\" = E'x\\\\'''\nWHERE \"id\" = '9'\n  AND pg_catalog.format('%s', \"note\") = 'it''s'\nRETURNING \"note\"")
+    g.table.selected = 1
+    assert change_sql(shop_keys(), g, .None) == .Ok("UPDATE \"public\".\"orders\"\nSET \"note\" = NULL\nWHERE \"id\" = '10'\n  AND \"note\" IS NULL\nRETURNING \"note\"")
+    let joined = g.clone()
+    joined.columns[1] = joined.columns[0].clone()
+    assert change_sql(shop_keys(), joined, .None).is_err()
+    let keyless = g.clone()
+    keyless.columns[0].table = 0
+    assert change_sql(shop_keys(), keyless, .None) == .Err("The result needs the primary key too: add id to the query")
+    let made = g.clone()
+    made.columns[2].table = 0
+    assert change_sql(shop_keys(), made, .None).is_err()
+    let cat = shop_keys()
+    cat.keys = Map.new()
+    assert change_sql(cat, g, .None).is_err()
+}

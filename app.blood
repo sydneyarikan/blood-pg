@@ -13,21 +13,37 @@ pub enum SideRow {
     Table(u64)
 }
 
-pub struct Grid {
-    pub title: str = ""
-    pub columns: Vec<Column> = []
-    pub widths: Vec<u16> = []
-    pub rows: Vec<Vec<Option<str>>> = []
-    pub more: bool = false
-    /// All rows there were, once an export has read past the ones here.
-    pub total: Option<u64> = .None
-    pub table: tui.kit.TableState = tui.kit.TableState {}
-    /// The selected column, and the first one on screen.
+/// An editor with its results. The one in use lives in [[App]] itself.
+pub struct Tab {
+    pub editor: tui.TextInputState = tui.TextInputState.multiline()
+    pub editor_left: u64 = 0
+    pub editor_top: u64 = 0
+    pub grid: Grid = Grid {}
+    pub trail: Vec<Grid> = []
+    pub record: bool = false
+    pub record_top: u64 = 0
+    pub recalled: Option<u64> = .None
+    pub draft: str = ""
+}
+
+/// What a running query is for, so that its result can be shown accordingly.
+pub struct Pending {
+    pub base: str = ""
+    pub sort: Option<(u64, bool)> = .None
+    pub find: str = ""
+    pub by_server: bool = false
+    /// Keep the result on screen, to come back to.
+    pub follows: bool = false
+    /// The same rows in another order, so the way back stays.
+    pub stays: bool = false
     pub column: u64 = 0
-    pub left: u64 = 0
 }
 
 pub struct App {
+    /// Which server and database this is, for the history.
+    pub address: str = ""
+    /// The user asked for the list of connections.
+    pub leave: bool = false
     /// Where we are connected, without the password.
     pub place: str
     /// Whether this connection was opened read-only.
@@ -86,6 +102,51 @@ pub struct App {
     /// How far the editor is scrolled, worked out the way the toolkit does.
     pub editor_left: u64 = 0
     pub editor_top: u64 = 0
+    /// All tabs, or none while there is only one. The one in use has an empty place here.
+    pub tabs: Vec<Tab> = []
+    pub tab: u64 = 0
+    /// The tab the running job belongs to.
+    pub job_tab: u64 = 0
+    pub closing: bool = false
+    pub pending: Pending = Pending {}
+    /// Results that were left by following a foreign key, the latest last.
+    pub trail: Vec<Grid> = []
+    /// A question in the bottom line, with the answer so far, or one to say yes or no to.
+    pub ask: Option<Ask> = .None
+    pub confirm: Option<Confirm> = .None
+    /// Waiting for the letter that says what to copy.
+    pub copying: bool = false
+    pub filling: Option<Filling> = .None
+    /// The last value given to each blank.
+    pub values: Map<str, str> = Map.new()
+    pub panel: Panel = .None
+    pub panel_table: tui.kit.TableState = tui.kit.TableState {}
+    pub panel_rows: u64 = 1
+    pub queries: Vec<NamedQuery> = []
+    pub queries_problem: str = ""
+    pub query_filter: str = ""
+    pub plan: Plan = Plan {}
+    pub json: Vec<JsonLine> = []
+    pub json_source: str = ""
+    pub json_folded: Set<u64> = Set.new()
+    pub chart_line: bool = false
+    pub chart_column: u64 = 0
+    pub map_table: u32 = 0
+    pub map_side: u64 = 1
+    pub map_back: Vec<u32> = []
+    pub watch: u64 = 0
+    pub watched: Vec<Grid> = []
+    pub watch_problem: str = ""
+    pub looking: bool = false
+    pub looked_ns: u64 = 0
+    /// The cell being changed, and its new text.
+    pub change: Option<Change> = .None
+    pub change_text: tui.TextInputState = tui.TextInputState.multiline()
+    /// Work for `main`: text for the clipboard with what it is, a named query to keep or forget,
+    /// and work for the connection that watches the server.
+    pub copied: Option<(str, str)> = .None
+    pub query_change: Option<(str, Option<str>)> = .None
+    pub asides: Vec<Aside> = []
     pub now_ns: u64 = 0
     pub side_rows: u64 = 1
     pub grid_rows: u64 = 1
@@ -145,20 +206,199 @@ pub fn refresh_side(mut a: App) {
     a.side_table.clamp(a.side.len(), a.side_rows)
 }
 
+/// Marks results whose unread rows are lost, because only one result can be open at a time.
+priv fn cut_grid(mut g: Grid) {
+    if g.more {
+        g.more = false
+        g.cut = true
+    }
+}
+
+priv fn cut_grids(mut a: App) {
+    cut_grid(mut a.grid)
+    for i in 0..a.trail.len() { cut_grid(mut a.trail[i]) }
+    for t in 0..a.tabs.len() {
+        cut_grid(mut a.tabs[t].grid)
+        for i in 0..a.tabs[t].trail.len() { cut_grid(mut a.tabs[t].trail[i]) }
+    }
+}
+
 priv fn start(mut a: App, move job: Job) {
+    if job is .Run { .. } | .Change { .. } | .Import { .. } | .Plan { .. } { cut_grids(mut a) }
+    a.job_tab = a.tab
     a.busy = true
     a.started_ns = a.now_ns
     a.jobs.push(move job)
 }
 
-/// Starts a query, unless one is still running.
-priv fn run_query(mut a: App, sql: str, title: str) {
+/// Whether nothing else is running; if something is, it says so.
+priv fn free(mut a: App) -> bool {
     if a.busy || a.cancelling {
         say(mut a, "A query is already running. Ctrl-C cancels it.", true)
+        return false
+    }
+    true
+}
+
+/// Starts a query, unless one is still running.
+priv fn run_query(mut a: App, sql: str, title: str, lead: str = "") {
+    if !free(mut a) { return }
+    a.pending = Pending { base: pageable(sql) ?? "" }
+    say(mut a, "", false)
+    start(mut a, .Run { sql: sql.clone(), title: title.clone(), lead: lead.clone() })
+}
+
+/// Shows the results in another order, or only those with `find`: here when all rows are here,
+/// else by asking the server again.
+priv fn rearrange(mut a: App, sort: Option<(u64, bool)>, find: str) {
+    if !a.grid.needs_server(sort) {
+        a.grid.sort = sort
+        a.grid.find = find.clone()
+        arrange(mut a.grid)
+        a.grid.table.select(0, a.grid.view.len(), a.grid_rows)
         return
     }
+    if !free(mut a) { return }
+    let sql = arranged_sql(a.grid.base, sort, find)
+    a.pending = Pending { base: a.grid.base.clone(), sort, find: find.clone(), by_server: sort is .Some(_) || !find.is_empty(), stays: true, column: a.grid.column }
     say(mut a, "", false)
-    start(mut a, .Run { sql: sql.clone(), title: title.clone() })
+    let title = a.grid.title.clone()
+    start(mut a, .Run { sql, title, lead: "" })
+}
+
+/// Sorts by the selected column: up, then down, then not at all.
+priv fn sort_grid(mut a: App) {
+    if a.grid.columns.is_empty() { return }
+    let c = a.grid.column
+    let next: Option<(u64, bool)> = match a.grid.sort {
+        .Some((column, down)) => if column != c { .Some((c, false)) } else if down { .None } else { .Some((c, true)) },
+        .None => .Some((c, false)),
+    }
+    let find = a.grid.find.clone()
+    rearrange(mut a, next, find)
+}
+
+priv fn follow(mut a: App) {
+    match follow_sql(a.catalog, a.grid) {
+        .Err(why) => say(mut a, "$why.", true),
+        .Ok((sql, title)) => {
+            if !free(mut a) { return }
+            run_query(mut a, sql, title)
+            a.pending.follows = true
+        },
+    }
+}
+
+priv fn go_back(mut a: App) {
+    if a.trail.is_empty() {
+        say(mut a, "This is the first result.", false)
+        return
+    }
+    let .Some(last) = (try a.trail.pop()).ok() else { return }
+    a.grid = last
+    a.record = false
+    let title = a.grid.title.clone()
+    say(mut a, "Back at $title", false)
+}
+
+/// Puts tab `to` in use and the current one away.
+pub fn visit(mut a: App, to: u64) {
+    if to == a.tab || to >= a.tabs.len() { return }
+    let old = Tab {
+        editor: std.mem.replace(mut a.editor, tui.TextInputState.multiline()), editor_left: a.editor_left, editor_top: a.editor_top,
+        grid: std.mem.replace(mut a.grid, Grid {}), trail: std.mem.replace(mut a.trail, []), record: a.record, record_top: a.record_top,
+        recalled: a.recalled, draft: std.mem.replace(mut a.draft, ""),
+    }
+    a.tabs[a.tab] = move old
+    let next = std.mem.replace(mut a.tabs[to], Tab {})
+    let Tab { editor, editor_left, editor_top, grid, trail, record, record_top, recalled, draft } = move next
+    a.editor = move editor
+    a.editor_left = editor_left
+    a.editor_top = editor_top
+    a.grid = move grid
+    a.trail = move trail
+    a.record = record
+    a.record_top = record_top
+    a.recalled = recalled
+    a.draft = draft
+    a.tab = to
+    a.completion = .None
+    a.closing = false
+}
+
+pub fn tab_count(a: App) -> u64 { std.num.max(a.tabs.len(), 1) }
+
+priv fn new_tab(mut a: App) {
+    if a.tabs.is_empty() { a.tabs.push(Tab {}) }
+    a.tabs.push(Tab {})
+    let last = a.tabs.len() - 1
+    visit(mut a, last)
+    a.pane = .Editor
+    a.panel = .None
+}
+
+priv fn close_tab(mut a: App) {
+    if a.tabs.len() < 2 {
+        say(mut a, "This is the only tab.", false)
+        return
+    }
+    if a.busy && a.job_tab == a.tab {
+        say(mut a, "Wait for the query in this tab, or cancel it with Ctrl-C.", true)
+        return
+    }
+    if !a.closing && !a.editor.text().trim().is_empty() {
+        a.closing = true
+        say(mut a, "Press Ctrl-X again to close this tab and lose its text.", true)
+        return
+    }
+    let gone = a.tab
+    visit(mut a, if gone == 0 { 1 } else { gone - 1 })
+    let _ = try a.tabs.remove(gone)
+    if a.tab > gone { a.tab -= 1 }
+    if a.job_tab > gone { a.job_tab -= 1 }
+    if a.tabs.len() == 1 { a.tabs = [] }
+    say(mut a, "", false)
+}
+
+/// Starts what the editor holds: the statement at the caret, or everything.
+priv fn run_editor(mut a: App, whole: bool, how: How) {
+    a.completion = .None
+    let text = a.editor.text()
+    if text.trim().is_empty() || !free(mut a) { return }
+    let range: Option<(u64, u64)> = if whole { .Some((0, text.len())) } else { statement_at(text, a.editor.caret()) }
+    let .Some((from, to)) = range else {
+        say(mut a, if statements(text).is_empty() { "There is nothing to run." } else { "Move the cursor into the statement to run, or press F6 to run them all." }, true)
+        return
+    }
+    let sql = text[from..to].clone()
+    if how is .Run { remember(mut a, sql.trim()) }
+    let names: Vec<str> = []
+    for b in blanks(sql) { if !names.contains(b.name) { names.push(b.name.clone()) } }
+    let lead = text[..from].clone()
+    if names.is_empty() {
+        launch(mut a, sql, lead, how)
+    } else {
+        a.filling = .Some(Filling { sql, lead, how, names })
+        ask_blank(mut a)
+    }
+}
+
+priv fn launch(mut a: App, sql: str, lead: str, how: How) {
+    match how {
+        .Run => {
+            a.panel = .None
+            run_query(mut a, sql, "query", lead)
+        },
+        .Plan => {
+            if !free(mut a) { return }
+            let single = statements(sql)
+            if single.len() != 1 { return }
+            // Without the semicolon, and running only what reads.
+            let bare = if sql.trim().ends_with(";") { sql.trim()[..sql.trim().len() - 1].clone() } else { sql.clone() }
+            say(mut a, "", false)
+            start(mut a, .Plan { sql: bare, lead: lead.clone(), run: pageable(sql) is .Some(_) })
+        },
+    }
 }
 
 /// Reads the next page when the selection gets close to the last row we have.
@@ -258,7 +498,7 @@ priv fn past_key(mut a: App, ev: terminal.Event) -> tui.Action {
 /// Asks for a file name, or says why there is nothing to export.
 priv fn ask_export(mut a: App) {
     if a.busy || a.cancelling { say(mut a, "Wait for the running query, or cancel it with Ctrl-C.", true) }
-    else if a.grid.total is .Some(_) { say(mut a, "The unread rows are gone after an export. Run the query again to export it again.", true) }
+    else if a.grid.total is .Some(_) || a.grid.cut { say(mut a, "The rows that were not on screen are gone. Run the query again to export all of them.", true) }
     else {
         a.export_name = .Some(csv_name(a.grid.title))
         a.export_replace = false
@@ -269,7 +509,10 @@ priv fn start_export(mut a: App, name: str) {
     if a.busy || a.cancelling { return }
     let columns: Vec<str> = []
     for c in a.grid.columns { columns.push(c.name.clone()) }
-    let job = Job.Export { path: name.clone(), replace: a.export_replace, columns, rows: a.grid.rows.clone() }
+    // As on screen: only the rows that match, in their order.
+    let rows: Vec<Vec<Option<str>>> = []
+    for r in a.grid.view { rows.push(a.grid.rows[r].clone()) }
+    let job = Job.Export { path: name.clone(), replace: a.export_replace, columns, rows }
     a.export_to = name.clone()
     a.export_name = .None
     a.exporting = true
@@ -304,9 +547,25 @@ priv fn export_key(mut a: App, name: str, ev: terminal.Event) -> tui.Action {
 priv fn changes_tables(tag: str) -> bool { tag.contains("CREATE") || tag.contains("DROP") || tag.contains("ALTER") || tag.contains("ROLLBACK") || tag.contains("SELECT INTO") }
 
 pub fn update(mut a: App, move msg: Msg) -> tui.Action {
+    // What a job brings belongs to the tab that asked for it.
+    let home = a.tab
+    let elsewhere = a.job_tab != home && msg is .Result(_) | .Page { .. } | .Exported { .. } | .ExportExists | .ExportFailed { .. } | .Failed(_) | .Changed(_)
+    // The question about replacing a file needs its result on screen.
+    let stay = msg is .ExportExists
+    if elsewhere {
+        let owner = a.job_tab
+        visit(mut a, owner)
+    }
+    let action = take_news(mut a, move msg)
+    if elsewhere && !stay { visit(mut a, home) }
+    action
+}
+
+priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
     match move msg {
         .Connected { pid, version } => {
             a.pid = pid
+            cut_grids(mut a)
             a.version = version
             say(mut a, "Connected. Write a query and press F5 or Ctrl-R, or pick a table.", false)
         },
@@ -325,7 +584,13 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
                 let count = if more { "First ${rows.len()} rows, more below" } else if rows.len() == 1 { "1 row" } else { "${rows.len()} rows" }
                 say(mut a, "$count · ${duration(took_ns)}", false)
                 let widths = column_widths(columns, rows)
-                a.grid = Grid { title, columns, widths, rows, more }
+                let p = std.mem.replace(mut a.pending, Pending {})
+                let old = std.mem.replace(mut a.grid, Grid { title, columns, widths, rows, more, base: p.base.clone(), sort: p.sort, find: p.find.clone(), by_server: p.by_server })
+                // The server has sorted and searched already.
+                for r in 0..a.grid.rows.len() { a.grid.view.push(r) }
+                if p.follows { a.trail.push(move old) } else if !p.stays { a.trail = [] }
+                if p.stays && p.column < a.grid.columns.len() { a.grid.column = p.column }
+                if p.follows { a.pane = .Results }
                 a.record = false
                 a.record_top = 0
             }
@@ -334,7 +599,10 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
             // Later rows may hold longer values than the ones the widths came from.
             let widths = column_widths(a.grid.columns, rows)
             for c in 0..widths.len() { a.grid.widths[c] = std.num.max(a.grid.widths[c], widths[c]) }
-            for row in move rows { a.grid.rows.push(move row) }
+            for row in move rows {
+                a.grid.view.push(a.grid.rows.len())
+                a.grid.rows.push(move row)
+            }
             a.grid.more = more
             say(mut a, if more { "${a.grid.rows.len()} rows so far, more below" } else { "${a.grid.rows.len()} rows, all read" }, false)
         },
@@ -385,7 +653,7 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
         .PickRow(row) => {
             let again = a.pane is .Results && a.grid.table.selected == row
             a.pane = .Results
-            a.grid.table.select(row, a.grid.rows.len(), a.grid_rows)
+            a.grid.table.select(row, a.grid.view.len(), a.grid_rows)
             if again { a.record = true }
         },
         .PickEditor => {
@@ -393,6 +661,34 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
             a.completion = .None
         },
         .PickSuggestion(row) => accept(mut a, row),
+        .PickTab(i) => visit(mut a, i),
+        .PickPanel(row) => pick_panel(mut a, row),
+        .Changed(value) => finish_change(mut a, value),
+        .Peeked { path, schema, name, columns, between } => {
+            let .Some(o) = a.catalog.named(schema, name) else {
+                say(mut a, "$schema.$name is not known. Press r to read the tables again.", true)
+                return .Redraw
+            }
+            match import_sql(a.catalog.objects[o], columns, between) {
+                .Err(why) => say(mut a, why, true),
+                .Ok(sql) => a.confirm = .Some(Confirm { kind: .Import { path: path.clone(), sql }, text: "Add the rows of $path to $schema.$name (${std.text.join(columns, ", ")})?" }),
+            }
+        },
+        .Imported { path, rows } => say(mut a, "Added $rows ${if rows == 1 { "row" } else { "rows" }} from $path", false),
+        .Planned(text) => match read_plan(text) {
+            .Some(plan) => {
+                a.plan = plan.clone()
+                open_panel(mut a, .Plan)
+                say(mut a, if plan.ran { "The query ran, and its rows were thrown away." } else { "Estimated only: this statement was not run, because it could change something." }, false)
+            },
+            .None => say(mut a, "PostgreSQL has no plan for this kind of statement.", true),
+        },
+        .Watched { which, result } => take_watched(mut a, which, move result),
+        .WatchFailed(why) => {
+            a.looking = false
+            a.watch_problem = why
+        },
+        .Told { note, failed } => say(mut a, note, failed),
         .PickPast(row) => take_past(mut a, row),
     }
     .Redraw
@@ -429,6 +725,46 @@ priv fn quit(mut a: App) -> tui.Action {
     a.warned = true
     say(mut a, "A transaction is open, and quitting rolls it back. Quit again to do so, or run COMMIT.", true)
     .Redraw
+}
+
+/// Leaves for the list of connections. The editor and results stay for when the user comes back.
+priv fn switch_database(mut a: App) -> tui.Action {
+    if (a.tx is .None && !a.busy) || a.warned {
+        a.leave = true
+        return .Quit
+    }
+    a.warned = true
+    say(mut a, if a.busy { "A query is running, and leaving stops it. Press F9 again to do so." } else { "A transaction is open, and leaving rolls it back. Press F9 again to do so, or run COMMIT." }, true)
+    .Redraw
+}
+
+/// Makes a screen that was left ready for a new connection.
+pub fn come_back(mut a: App) {
+    a.leave = false
+    a.busy = true
+    a.started_ns = 0
+    a.cancelling = false
+    a.cancel = false
+    a.exporting = false
+    a.warned = false
+    a.stale = false
+    a.pid = 0
+    a.tx = .None
+    a.fatal = .None
+    a.jobs = []
+    a.completion = .None
+    a.panel = .None
+    a.ask = .None
+    a.confirm = .None
+    a.copying = false
+    a.filling = .None
+    a.change = .None
+    a.watched = []
+    a.looking = false
+    a.asides = []
+    // The rows that were not read yet went with the old connection.
+    cut_grids(mut a)
+    say(mut a, "Connecting…", false)
 }
 
 priv fn hit(ev: terminal.Event, code: u32, mods: u8 = 0) -> bool { tui.matches_chord(tui.chord(code, mods), ev) }
@@ -470,6 +806,8 @@ priv fn side_key(mut a: App, ev: terminal.Event) -> tui.Action {
         open_side(mut a)
     } else if hit(ev, 'd') {
         describe(mut a)
+    } else if hit(ev, 'i') {
+        ask_import(mut a)
     } else if hit(ev, 'r') {
         if !a.busy { start(mut a, .Tables) }
     } else if !a.side_table.handle_key(ev, a.side.len(), a.side_rows) {
@@ -479,16 +817,27 @@ priv fn side_key(mut a: App, ev: terminal.Event) -> tui.Action {
 }
 
 priv fn grid_key(mut a: App, ev: terminal.Event) -> tui.Action {
-    if hit(ev, terminal.KEY_ENTER) && !a.grid.rows.is_empty() {
+    if hit(ev, terminal.KEY_ENTER) && !a.grid.view.is_empty() {
         a.record = true
         a.record_top = 0
     } else if hit(ev, 'x') && !a.grid.columns.is_empty() {
         ask_export(mut a)
+    } else if cell_key(mut a, ev) {
+        return .Redraw
+    } else if hit(ev, 's') {
+        sort_grid(mut a)
+    } else if hit(ev, '/') && !a.grid.columns.is_empty() {
+        a.ask = .Some(Ask { kind: .Rows, label: "Show rows with", text: a.grid.find.clone() })
+    } else if hit(ev, terminal.KEY_ESCAPE) && !a.grid.find.is_empty() {
+        let sort = a.grid.sort
+        rearrange(mut a, sort, "")
+    } else if hit(ev, 'p') {
+        open_chart(mut a)
     } else if hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') {
         if a.grid.column > 0 { a.grid.column -= 1 }
     } else if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') {
         if a.grid.column + 1 < a.grid.columns.len() { a.grid.column += 1 }
-    } else if a.grid.table.handle_key(ev, a.grid.rows.len(), a.grid_rows) {
+    } else if a.grid.table.handle_key(ev, a.grid.view.len(), a.grid_rows) {
         read_ahead(mut a)
     } else {
         return .None
@@ -508,9 +857,11 @@ priv fn record_key(mut a: App, ev: terminal.Event) -> tui.Action {
         a.record_top = std.num.min(a.record_top + a.grid_rows, last)
     } else if hit(ev, terminal.KEY_PAGE_UP) {
         a.record_top = if a.record_top > a.grid_rows { a.record_top - a.grid_rows } else { 0 }
+    } else if hit(ev, 'b') || hit(ev, terminal.KEY_BACKSPACE) {
+        go_back(mut a)
     } else if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') || hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') {
         let step: i64 = if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') { 1 } else { -1 }
-        let _ = a.grid.table.move_by(step, a.grid.rows.len(), a.grid_rows)
+        let _ = a.grid.table.move_by(step, a.grid.view.len(), a.grid_rows)
         a.record_top = 0
         read_ahead(mut a)
     } else {
@@ -591,7 +942,7 @@ priv fn wheel(mut a: App, step: i64) -> tui.Action {
         let last = if a.record_lines > a.grid_rows { a.record_lines - a.grid_rows } else { 0 }
         a.record_top = std.num.clamp(a.record_top.to_i64() + step, 0, last.to_i64()).to_u64()
     } else {
-        let _ = a.grid.table.move_by(step, a.grid.rows.len(), a.grid_rows)
+        let _ = a.grid.table.move_by(step, a.grid.view.len(), a.grid_rows)
         read_ahead(mut a)
     }
     .Redraw
@@ -600,7 +951,11 @@ priv fn wheel(mut a: App, step: i64) -> tui.Action {
 pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
     match ev {
         .Mouse { kind, .. } => {
-            if a.past_open || a.export_name is .Some(_) { return .None }
+            if a.past_open || a.export_name is .Some(_) || asking(a) { return .None }
+            if !(a.panel is .None) {
+                let step: i64 = if kind == terminal.MOUSE_SCROLL_UP { -3 } else if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { 0 }
+                return if step == 0 { .None } else { panel_wheel(mut a, step) }
+            }
             return if kind == terminal.MOUSE_SCROLL_UP { wheel(mut a, -3) } else if kind == terminal.MOUSE_SCROLL_DOWN { wheel(mut a, 3) } else { .None }
         },
         .Paste { span } => {
@@ -610,7 +965,17 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
                 if !a.export_replace { a.export_name = .Some("$name${terminal.sanitize(text.replace("\n", "").replace("\r", ""))}") }
                 return .Redraw
             }
-            if !(a.pane is .Editor) || a.past_open { return .None }
+            if a.ask.clone() is .Some(ask) {
+                ask.text.push(terminal.sanitize(text.replace("\n", "").replace("\r", "")))
+                a.ask = .Some(ask)
+                narrow(mut a)
+                return .Redraw
+            }
+            if a.panel is .Change && a.confirm is .None {
+                let _ = a.change_text.paste(text)
+                return .Redraw
+            }
+            if !(a.pane is .Editor) || a.past_open || asking(a) || !(a.panel is .None) { return .None }
             a.completion = .None
             let _ = a.editor.paste(text)
             return .Redraw
@@ -618,6 +983,7 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
         _ => {},
     }
     if hit(ev, 'q', terminal.MOD_CTRL) { return quit(mut a) }
+    if hit(ev, terminal.KEY_F1 + 8) { return switch_database(mut a) }
     if hit(ev, 'c', terminal.MOD_CTRL) {
         if a.busy && !a.cancelling {
             a.cancel = true
@@ -629,22 +995,40 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
         return .Redraw
     }
     if a.export_name.clone() is .Some(name) { return export_key(mut a, name, ev) }
-    if a.past_open { return past_key(mut a, ev) }
+    if asking(a) { return ask_key(mut a, ev) }
+    if a.past_open && !is_function_key(ev) { return past_key(mut a, ev) }
     if hit(ev, terminal.KEY_F1 + 1) {
+        if a.past_open { return past_key(mut a, ev) }
+        close_panel(mut a)
         a.past_open = true
         a.completion = .None
         a.past_filter = ""
         a.past_table = tui.kit.TableState {}
         return .Redraw
     }
-    if hit(ev, 'r', terminal.MOD_CTRL) || hit(ev, terminal.KEY_F1 + 4) {
-        a.completion = .None
-        let sql = a.editor.text()
-        if !sql.trim().is_empty() {
-            let free = !a.busy && !a.cancelling
-            run_query(mut a, sql, "query")
-            if free { remember(mut a, sql.trim()) }
-        }
+    if a.panel is .Change { return change_key(mut a, ev) }
+    if is_function_key(ev) || hit(ev, 'r', terminal.MOD_CTRL) {
+        a.past_open = false
+        return function_key(mut a, ev)
+    }
+    if hit(ev, 't', terminal.MOD_CTRL) {
+        new_tab(mut a)
+        return .Redraw
+    }
+    if hit(ev, 'g', terminal.MOD_CTRL) && a.tabs.len() > 1 {
+        let next = (a.tab + 1) % a.tabs.len()
+        visit(mut a, next)
+        return .Redraw
+    }
+    if hit(ev, 'x', terminal.MOD_CTRL) {
+        close_tab(mut a)
+        return .Redraw
+    }
+    a.closing = false
+    if !(a.panel is .None) { return panel_key(mut a, ev) }
+    if hit(ev, 's', terminal.MOD_CTRL) {
+        if a.editor.text().trim().is_empty() { say(mut a, "Write a query first, then keep it with Ctrl-S.", false) }
+        else { a.ask = .Some(Ask { kind: .Keep, label: "Keep this query as", text: "" }) }
         return .Redraw
     }
     if a.filtering { return filter_key(mut a, ev) }

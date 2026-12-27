@@ -1,0 +1,129 @@
+/// Tests for finding databases in Docker.
+namespace blood_pg
+
+priv const INSPECT: str = r#"[
+{"Id":"aaa","Name":"/shop-db-1","State":{"Running":true},"HostConfig":{"PortBindings":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"5433"}]}},
+ "Config":{"Image":"postgres:18-alpine","ExposedPorts":{"5432/tcp":{}},"Env":["POSTGRES_USER=me","POSTGRES_PASSWORD=p=w d","PGDATA=/x"],
+  "Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"db","com.docker.compose.project.working_dir":"/home/me/shop"}},
+ "NetworkSettings":{"Ports":{"5432/tcp":[{"HostIp":"0.0.0.0","HostPort":"5433"},{"HostIp":"::","HostPort":"5433"}]},"Networks":{"n":{"IPAddress":"172.1.0.2"}}},"Mounts":[]},
+{"Id":"bbb","Name":"/lonely","State":{"Running":true},"HostConfig":{"PortBindings":null},
+ "Config":{"Image":"registry.local/team/own-db","ExposedPorts":{"5432/tcp":{}},"Env":["PG_MAJOR=17","POSTGRES_DB=data","POSTGRES_PASSWORD_FILE=/run/secrets/pw"],"Labels":null},
+ "NetworkSettings":{"Ports":{"5432/tcp":null},"Networks":{"n":{"IPAddress":"172.1.0.3"}}},"Mounts":[{"Source":"/home/me/pw.txt","Destination":"/run/secrets/pw"}]},
+{"Id":"ccc","Name":"/old","State":{"Running":false},"HostConfig":{"PortBindings":{"5432/tcp":[{"HostIp":"","HostPort":"5499"}]}},
+ "Config":{"Image":"postgis/postgis:16","ExposedPorts":{"5432/tcp":{}},"Env":["POSTGRES_PASSWORD=x"],"Labels":{}},"NetworkSettings":{"Ports":{},"Networks":{}},"Mounts":[]},
+{"Id":"ddd","Name":"/app","State":{"Running":true},"HostConfig":{},"Config":{"Image":"shop-app","ExposedPorts":{"8000/tcp":{}},"Env":["POSTGRES_PASSWORD=x","POSTGRES_USER=me"],"Labels":{}},"NetworkSettings":{"Ports":{},"Networks":{}},"Mounts":[]},
+{"Id":"eee","Name":"/metrics","State":{"Running":true},"HostConfig":{},"Config":{"Image":"prom/postgres-exporter","ExposedPorts":{"9187/tcp":{}},"Env":[],"Labels":{}},"NetworkSettings":{"Ports":{},"Networks":{}},"Mounts":[]}
+]"#
+
+priv const COMPOSE: str = r#"{"name":"blog","services":{
+ "db":{"image":"postgres:16","environment":{"POSTGRES_PASSWORD":"s3","POSTGRES_USER":"blog","EMPTY":null},"ports":[{"mode":"ingress","host_ip":"127.0.0.1","target":5432,"published":"6001","protocol":"tcp"}]},
+ "web":{"build":{"context":"."},"environment":{"POSTGRES_PASSWORD":"s3"},"ports":[{"target":80,"published":"8080"}]},
+ "search":{"image":"pgvector/pgvector:pg17"}}}"#
+
+priv fn docker_list() -> Vec<Found> {
+    let secrets: Vec<(u64, str)> = []
+    read_containers(INSPECT, mut secrets)
+}
+
+test "containers are recognised, with where and how to sign in" {
+    let secrets: Vec<(u64, str)> = []
+    let all = read_containers(INSPECT, mut secrets)
+    assert all.len() == 3
+    assert all[0].name == "shop/db" && all[0].host == "127.0.0.1" && all[0].port == 5433 && all[0].password == "p=w d" && all[0].database == "me"
+    // No published port, so its own address.
+    assert all[1].name == "lonely" && all[1].host == "172.1.0.3" && all[1].port == 5432 && all[1].user == "postgres" && all[1].database == "data"
+    assert secrets == [(1u64, "/home/me/pw.txt")]
+    assert all[2].state is .Stopped && all[2].port == 5499
+}
+
+test "compose services are recognised" {
+    let all = read_compose(COMPOSE, "/home/me/blog", "")
+    assert all.len() == 2
+    assert all[0].name == "blog/db" && all[0].state is .Missing && all[0].port == 6001 && all[0].user == "blog" && all[0].password == "s3"
+    assert all[1].name == "blog/search" && all[1].user == "postgres"
+}
+
+test "nonsense from Docker finds nothing" {
+    for text in ["", "null", "[]", "{", "[1,2]", "{\"services\":3}", "Error: x"] {
+        let secrets: Vec<(u64, str)> = []
+        assert read_containers(text, mut secrets).is_empty() && read_compose(text, "/", "").is_empty()
+    }
+}
+
+test "compose files are found, but not in other people's code" {
+    provide { std.sys.MemFs } {
+        for dir in ["/h/shop", "/h/deep/er/api", "/h/shop/node_modules/x", "/h/go/pkg/mod/pgx", "/h/.cache/y", "/h/web", "/h/lib/.devcontainer"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/h/shop/compose.yaml", "image: postgres")?
+        std.sys.write_text("/h/shop/compose.prod.yaml", "image: postgres")?
+        std.sys.write_text("/h/deep/er/api/docker-compose.dev.yml", "image: PostGIS/postgis")?
+        std.sys.write_text("/h/shop/node_modules/x/compose.yaml", "image: postgres")?
+        std.sys.write_text("/h/go/pkg/mod/pgx/compose.yaml", "image: postgres")?
+        std.sys.write_text("/h/.cache/y/compose.yaml", "image: postgres")?
+        std.sys.write_text("/h/web/compose.yaml", "image: nginx")?
+        std.sys.write_text("/h/lib/.devcontainer/docker-compose.yml", "image: postgres")?
+        let stop = std.sync.Atomic.new<bool>(false)
+        let found = find_compose("/h", stop)
+        assert found.len() == 3
+        for want in [("/h/shop", ""), ("/h/deep/er/api", "docker-compose.dev.yml"), ("/h/lib/.devcontainer", "")] { assert found.contains(want) }
+    }
+}
+
+test "a found database opens like a saved one, unless it has to start first" {
+    let p = Picker { list: [] }
+    let _ = picker_update(mut p, .Found { list: docker_list(), done: true, problem: "" })
+    let t = shown(mut p, 110, 20)
+    assert t.contains("shop/db") && t.contains("● running") && t.contains("○ stopped") && !t.contains("p=w d")
+    assert tap(mut p, terminal.KEY_ENTER) is .Quit && p.chosen == .Some(0)
+    if p.target(0) is .Some(s) { assert s.port == 5433 && s.password == "p=w d" && !s.read_only } else { assert false }
+    p.chosen = .None
+    let _ = tap(mut p, terminal.KEY_END)
+    assert tap(mut p, terminal.KEY_ENTER) is .Redraw && p.note.contains("docker start old")
+    let _ = tap(mut p, 'n')
+    assert p.errand is .None && p.start is .None
+    let _ = tap(mut p, terminal.KEY_ENTER)
+    let _ = tap(mut p, 'y')
+    assert p.errand is .Some(.Start(_)) && p.starting
+    let now = docker_list()[2].clone()
+    now.state = .Running
+    now.port = 5500
+    assert picker_update(mut p, .Started(now)) is .Quit && p.chosen == .Some(2)
+    if p.target(2) is .Some(s) { assert s.port == 5500 } else { assert false }
+}
+
+test "a saved connection stands for the container it leads to" {
+    let p = Picker { list: [Saved { name: "mine", host: "localhost", port: 5433, user: "me", database: "me", read_only: true }] }
+    let _ = picker_update(mut p, .Found { list: docker_list(), done: true, problem: "" })
+    assert p.count() == 3
+    let t = shown(mut p, 110, 20)
+    assert t.contains("mine") && !t.contains("shop/db")
+    // Read-only applies to found ones too, for as long as the program runs.
+    let _ = tap(mut p, terminal.KEY_DOWN)
+    let _ = tap(mut p, 'w')
+    if p.target(1) is .Some(s) { assert s.name == "lonely" && s.read_only } else { assert false }
+    assert !p.changed
+    let _ = tap(mut p, 'd')
+    let _ = tap(mut p, 'y')
+    assert p.count() == 3 && !p.changed
+}
+
+test "searching again keeps the selection" {
+    let p = Picker { list: [] }
+    let _ = picker_update(mut p, .Found { list: docker_list(), done: false, problem: "" })
+    let _ = tap(mut p, terminal.KEY_DOWN)
+    let list = docker_list()
+    let _ = try list.remove(0)
+    let _ = tap(mut p, 'r')
+    assert p.searching && p.errand is .Some(.Search)
+    let _ = picker_update(mut p, .Found { list, done: true, problem: "" })
+    assert p.table.selected == 0 && !p.searching
+}
+
+test "leaving for another database warns about unfinished work" {
+    let a = sample()
+    write(mut a, "select 1")
+    let _ = press(mut a, terminal.KEY_F1 + 4)
+    assert press(mut a, terminal.KEY_F1 + 8) is .Redraw && !a.leave
+    assert press(mut a, terminal.KEY_F1 + 8) is .Quit && a.leave
+    come_back(mut a)
+    assert a.busy && !a.leave && a.jobs.is_empty() && a.editor.text() == "select 1"
+}

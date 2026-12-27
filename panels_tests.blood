@@ -1,0 +1,411 @@
+/// Tests for tabs, prompts and panels.
+namespace blood_pg
+
+/// Row `y` as plain text.
+priv fn paint_line(p: Paint, y: u64) -> str {
+    let out: str = ""
+    for x in 0..p.cols { if p.cells[y * p.cols + x] != 0 { std.text.push_scalar(mut out, p.cells[y * p.cols + x]) } }
+    out
+}
+
+priv fn f(n: u32) -> u32 { terminal.KEY_F1 + n - 1 }
+
+/// A screen that shows the orders, with their keys known.
+priv fn with_orders() -> App {
+    let a = sample()
+    a.catalog = shop_keys()
+    a.grid = orders_grid()
+    a.grid.widths = column_widths(a.grid.columns, a.grid.rows)
+    a.grid.title = "public.orders"
+    a.pane = .Results
+    a
+}
+
+priv fn done(mut a: App, move msg: Msg) {
+    let _ = update(mut a, move msg)
+    let _ = update(mut a, .Idle(.None))
+}
+
+priv fn go(mut a: App, keys: str) { for c in keys.chars() { let _ = press(mut a, c) } }
+
+test "F5 runs the statement at the cursor, F6 everything" {
+    let a = sample()
+    write(mut a, "select 1; select 2")
+    let _ = press(mut a, f(5))
+    if a.jobs[0] is .Run { sql, lead, .. } { assert sql == "select 2" && lead == "select 1; " } else { assert false }
+    let _ = update(mut a, .Idle(.None))
+    let _ = press(mut a, f(6))
+    assert asked(a) == "select 1; select 2"
+}
+
+test "errors point into the whole editor" {
+    let e = pg.Error.Server(pg.ServerError { severity: "ERROR", code: "42703", message: "no", position: 8 })
+    assert explain(e, "select x", 0, "select 1;\n\n").contains("(line 3, column 8)")
+}
+
+test "following a key opens its row, and b goes back" {
+    let a = with_orders()
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    let _ = press(mut a, 'f')
+    assert asked(a).contains("\"customers\" WHERE \"id\" = '7'")
+    done(mut a, people(1, false))
+    assert a.trail.len() == 1 && a.grid.rows.len() == 1 && screen(mut a, 120, 30).contains("b goes back")
+    let _ = press(mut a, 'b')
+    assert a.trail.is_empty() && a.grid.title == "public.orders" && a.grid.column == 1
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    let _ = press(mut a, 'f')
+    assert a.failed && a.jobs.len() == 1
+}
+
+test "s sorts here when all rows are here, else on the server" {
+    let a = with_orders()
+    let _ = press(mut a, 's')
+    assert a.jobs.is_empty() && a.grid.view == [2u64, 0, 1]
+    let _ = press(mut a, 's')
+    let _ = press(mut a, 's')
+    assert a.grid.view == [0u64, 1, 2]
+    a.grid.more = true
+    let _ = press(mut a, 's')
+    assert asked(a).ends_with("ORDER BY 1 NULLS LAST")
+    done(mut a, people(3, false))
+    assert a.grid.by_server && a.grid.sort == .Some((0u64, false)) && a.grid.base == "select * from orders"
+    // The rows are all here now, but may be only a part, so taking the order off asks again.
+    let _ = press(mut a, 's')
+    let _ = update(mut a, .Idle(.None))
+    assert a.jobs.len() == 2
+}
+
+test "/ narrows the rows while typing, and Esc shows all" {
+    let a = with_orders()
+    go(mut a, "/app")
+    assert a.grid.view == [2u64]
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.grid.find == "app" && screen(mut a, 120, 30).contains("with “app”")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.grid.view.len() == 3
+    a.grid.more = true
+    go(mut a, "/x")
+    assert a.jobs.is_empty()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked(a).contains("ILIKE '%x%'")
+}
+
+test "c copies a cell or a row" {
+    let a = with_orders()
+    let ways: Vec<(u32, str)> = [('c', "9"), ('r', "9\t7"), ('j', "{\"id\": 9"), ('i', "INSERT INTO \"public\"")]
+    for (key, start) in ways {
+        let _ = press(mut a, 'c')
+        let _ = press(mut a, key)
+        if a.copied is .Some((_, text)) { assert text.starts_with(start) } else { assert false }
+        a.copied = .None
+    }
+    let _ = press(mut a, 'c')
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.copied is .None && !a.copying
+}
+
+test "a cell changes only after its UPDATE was shown and agreed to" {
+    let a = with_orders()
+    a.grid.column = 2
+    let _ = press(mut a, 'e')
+    assert a.panel is .Change && a.change_text.text() == "it's"
+    // F keys and letters belong to the text here.
+    go(mut a, "q!")
+    let _ = press(mut a, terminal.KEY_ENTER, terminal.MOD_ALT)
+    let _ = press(mut a, terminal.KEY_BACKSPACE)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.jobs.is_empty() && screen(mut a, 120, 40).contains("SET \"note\" = 'it''sq!'")
+    let _ = press(mut a, 'y')
+    assert a.jobs.len() == 1 && asked(a).starts_with("UPDATE")
+    // Opening something meanwhile must not lose track of the cell.
+    let _ = press(mut a, f(1))
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    done(mut a, .Changed([.Some("stored")]))
+    assert a.grid.rows[0][2] == .Some("stored") && !a.failed
+}
+
+test "NULL can be set and left, and nothing runs without a change" {
+    let a = with_orders()
+    a.grid.column = 2
+    let _ = press(mut a, 'e')
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.note.contains("already")
+    let _ = press(mut a, 'n', terminal.MOD_CTRL)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    if a.change is .Some(c) { assert c.sql.contains("SET \"note\" = NULL") } else { assert false }
+    let _ = press(mut a, 'n')
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.panel is .None && a.jobs.is_empty()
+    a.read_only = true
+    let _ = press(mut a, 'e')
+    assert a.panel is .None && a.failed
+}
+
+test "a change that matched no row says so" {
+    let a = with_orders()
+    a.grid.column = 2
+    let _ = press(mut a, 'e')
+    go(mut a, "x")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, 'y')
+    done(mut a, .Changed([]))
+    assert a.failed && a.grid.rows[0][2] == .Some("it's")
+}
+
+test "tabs keep their own text and results" {
+    let a = sample()
+    write(mut a, "select 1")
+    let _ = press(mut a, f(5))
+    // The answer comes while another tab is open, and goes to the one that asked.
+    let _ = press(mut a, 't', terminal.MOD_CTRL)
+    assert a.tab == 1 && a.editor.is_empty()
+    write(mut a, "second")
+    done(mut a, people(3, true))
+    assert a.tab == 1 && a.grid.rows.is_empty() && a.tabs[0].grid.rows.len() == 3
+    assert screen(mut a, 100, 30).row(1).contains("1 select 1")
+    let _ = press(mut a, 'g', terminal.MOD_CTRL)
+    assert a.tab == 0 && a.editor.text() == "select 1" && a.grid.more
+    // Only one result can be read on at a time.
+    let _ = press(mut a, 'g', terminal.MOD_CTRL)
+    let _ = press(mut a, f(5))
+    assert a.tabs[0].grid.cut && !a.tabs[0].grid.more
+    let _ = press(mut a, 'x', terminal.MOD_CTRL)
+    assert a.tabs.len() == 2 && a.failed
+    let _ = update(mut a, .Idle(.None))
+    let _ = press(mut a, 'x', terminal.MOD_CTRL)
+    let _ = press(mut a, 'x', terminal.MOD_CTRL)
+    assert a.tabs.is_empty() && a.tab == 0 && a.editor.text() == "select 1"
+}
+
+test "closing an earlier tab keeps the running one's results in place" {
+    let a = sample()
+    for _i in 0..2u64 { let _ = press(mut a, 't', terminal.MOD_CTRL) }
+    write(mut a, "select 3")
+    let _ = press(mut a, f(5))
+    let _ = press(mut a, 'g', terminal.MOD_CTRL)
+    let _ = press(mut a, 'x', terminal.MOD_CTRL)
+    assert a.tabs.len() == 2 && a.tab == 0 && a.job_tab == 1
+    done(mut a, people(2, false))
+    assert a.tabs[1].grid.rows.len() == 2
+}
+
+test "blanks are asked for, and remembered" {
+    let a = sample()
+    write(mut a, "select {{who}}, {{day}}, {{who}}")
+    a.completion = .None
+    let _ = press(mut a, f(5))
+    assert screen(mut a, 100, 30).contains("who (1 of 2): ")
+    write(mut a, "me")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    write(mut a, "x'")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked(a) == "select 'me', 'x''', 'me'" && a.history == ["select {{who}}, {{day}}, {{who}}"]
+    done(mut a, people(1, false))
+    let _ = press(mut a, f(5))
+    if a.ask is .Some(ask) { assert ask.text == "me" } else { assert false }
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.filling is .None && a.jobs.len() == 1
+}
+
+test "queries are kept, found, replaced and removed" {
+    let a = sample()
+    write(mut a, "select 1")
+    let _ = press(mut a, 's', terminal.MOD_CTRL)
+    write(mut a, "one")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.queries.len() == 1 && a.query_change == .Some(("one", .Some("select 1")))
+    write(mut a, "2")
+    let _ = press(mut a, 's', terminal.MOD_CTRL)
+    write(mut a, "one")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, 'y')
+    assert a.queries.len() == 1 && a.queries[0].sql == "select 12"
+    put_text(mut a, "")
+    let _ = press(mut a, f(3))
+    write(mut a, "ONE")
+    assert screen(mut a, 100, 30).contains("1 of 1")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.editor.text() == "select 12" && a.panel is .None
+    let _ = press(mut a, f(3))
+    let _ = press(mut a, 'd', terminal.MOD_CTRL)
+    let _ = press(mut a, 'y')
+    assert a.queries.is_empty() && a.query_change == .Some(("one", .None))
+}
+
+test "kept queries are stored per database" {
+    provide { std.sys.MemFs } {
+        assert store_query("/c/queries.json", "one", "a", .Some("select 1")) is .None
+        assert store_query("/c/queries.json", "two", "a", .Some("select 2")) is .None
+        assert store_query("/c/queries.json", "one", "a", .Some("select 3")) is .None
+        assert load_queries("/c/queries.json", "one") == .Ok([NamedQuery { place: "one", name: "a", sql: "select 3" }])
+        assert store_query("/c/queries.json", "one", "a", .None) is .None
+        assert load_queries("/c/queries.json", "one") == .Ok([])
+        assert load_queries("/c/queries.json", "two") == .Ok([NamedQuery { place: "two", name: "a", sql: "select 2" }])
+    }
+}
+
+priv const PLAN: str = r#"[{"Plan":{"Node Type":"Hash Join","Join Type":"Left","Actual Total Time":10.0,"Actual Loops":1,"Actual Rows":5,"Plan Rows":100,"Total Cost":50,"Hash Cond":"(a.x = b.y)",
+ "Plans":[{"Node Type":"Gather","Workers Launched":1,"Actual Total Time":6.0,"Actual Loops":1,"Actual Rows":9,"Plan Rows":9,"Plans":[{"Node Type":"Seq Scan","Relation Name":"a","Alias":"a","Actual Total Time":5.0,"Actual Loops":2,"Actual Rows":4,"Plan Rows":4,"Filter":"(q > 1)"}]},
+ {"Node Type":"Index Scan","Index Name":"b_pkey","Relation Name":"b","Alias":"bb","Actual Total Time":0.5,"Actual Loops":2,"Actual Rows":1,"Plan Rows":1,"Sort Key":["b.y","b.z"]}]},"Planning Time":0.3,"Execution Time":11.0}]"#
+
+test "a plan shows where the time goes" {
+    let .Some(p) = read_plan(PLAN) else { assert false; return }
+    assert p.ran && p.total == 11.0 && p.steps.len() == 4
+    assert p.steps[0].name == "Hash Left Join" && p.steps[0].own == 3.0 && p.steps[0].surprising()
+    // Two processes at the same time: 5 ms each, 5 ms in all.
+    assert p.steps[2].name == "Seq Scan on a" && p.steps[2].own == 5.0 && p.steps[2].share == 0.5 && p.steps[1].own == 1.0
+    assert p.steps[3].name == "Index Scan using b_pkey on b bb" && p.steps[3].details == ["Sort Key: b.y, b.z"]
+    assert read_plan("[]") is .None && read_plan("x") is .None
+}
+
+test "only queries that read are run for their plan" {
+    let a = sample()
+    write(mut a, "select 1;")
+    let _ = press(mut a, f(4))
+    if a.jobs[0] is .Plan { sql, run, .. } { assert run && sql == "select 1" } else { assert false }
+    done(mut a, .Planned(PLAN))
+    assert a.panel is .Plan && screen(mut a, 120, 40).contains("Seq Scan on a")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    put_text(mut a, "delete from x")
+    let _ = press(mut a, f(4))
+    if a.jobs[1] is .Plan { run, .. } { assert !run } else { assert false }
+}
+
+test "JSON folds and unfolds" {
+    let a = with_orders()
+    a.grid.rows[0][0] = .Some("{\"a\": [1, {\"b\": \"x\"}], \"c\": null}")
+    let _ = press(mut a, 'v')
+    assert a.panel is .Json && json_shown(a).len() == 6
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, 'c')
+    assert a.copied == .Some(("value", "[1, {\"b\": \"x\"}]"))
+    let _ = press(mut a, terminal.KEY_LEFT)
+    assert json_shown(a).len() == 3 && screen(mut a, 100, 40).contains("a: 2 items")
+    let _ = press(mut a, terminal.KEY_LEFT)
+    assert a.panel_table.selected == 0
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    let _ = press(mut a, terminal.KEY_DOWN)
+    a.grid.rows[1][0] = .Some("{broken")
+    let _ = press(mut a, 'v')
+    assert a.panel is .None
+}
+
+test "charts draw bars and lines" {
+    let points: Vec<Point> = [Point { label: "a", value: .Some(4.0), text: "4" }, Point { label: "b", value: .Some(-2.0), text: "-2" }, Point { label: "c", value: .None, text: "NULL" }]
+    let bars = draw_bars(points, 0, 24, 3)
+    assert paint_line(bars, 0).starts_with("a ████") && paint_line(bars, 0).ends_with("4")
+    assert !paint_line(bars, 2).contains("█") && paint_line(bars, 2).contains("NULL")
+    let line = draw_line(points, 24, 6)
+    assert paint_line(line, 0).starts_with("4") && paint_line(line, 4).starts_with("-2")
+    for size in [(0u64, 0u64), (1, 1), (5, 2), (200, 50)] {
+        assert draw_bars(points, 0, size.0, size.1).rows == size.1
+        assert draw_line(points, size.0, size.1).rows == size.1
+        assert draw_line([points[0].clone()], size.0, size.1).cols == size.0
+    }
+    assert paint_line(draw_line([points[2].clone()], 60, 9), 0).contains("no numbers")
+}
+
+test "the map shows both directions and moves" {
+    let a = with_orders()
+    let _ = press(mut a, f(8))
+    assert a.panel is .Map
+    a.map_table = 20
+    let t = screen(mut a, 140, 40)
+    assert t.contains("orders") && t.contains("customers") && t.contains("customer_id")
+    let _ = press(mut a, terminal.KEY_LEFT)
+    assert a.map_side == 1
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.map_table == 10 && referring(a.catalog, 10).len() == 1
+    let _ = press(mut a, 'b')
+    assert a.map_table == 20
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    let _ = press(mut a, 'o')
+    assert asked(a) == "SELECT * FROM \"public\".\"customers\"" && a.panel is .None
+}
+
+test "the map holds many tables" {
+    let cat = shop_keys()
+    for i in 0..30u32 {
+        let o = Object.new(.Relation, "public", "part$i", "table", true)
+        o.oid = 100 + i
+        o.fields = [Field { name: "order_id", lower: "order_id", kind: "integer", number: 1 }]
+        cat.add(move o)
+        cat.links.push(Link { from: 100 + i, columns: [1], to: 20, targets: [1] })
+    }
+    for size in [(120u64, 30u64), (40, 5), (39, 4), (300, 90)] {
+        for at in [0u64, 15, 29] { assert draw_map(cat, 20, 0, at, size.0, size.1).cols == size.0 }
+    }
+    let p = draw_map(cat, 20, 0, 29, 120, 30)
+    let all = ""
+    for y in 0..p.rows { all.push(paint_line(p, y)) }
+    assert all.contains("part29") && all.contains("of 30")
+}
+
+test "the server screen asks every two seconds, and cancels after a question" {
+    let a = sample()
+    a.now_ns = 10_000_000_000
+    let _ = press(mut a, f(7))
+    keep_looking(mut a)
+    keep_looking(mut a)
+    assert a.asides.len() == 1 && a.asides[0] is .Look(0)
+    let rows: Vec<Vec<Option<str>>> = [[.Some("41"), .Some("select 1")], [.Some("42"), .Some("select 2")]]
+    let columns: Vec<Column> = [Column { name: "pid", numeric: true }, Column { name: "query", numeric: false }]
+    let _ = update(mut a, .Watched { which: 0, result: ResultSet { title: "", columns: columns.clone(), rows: rows.clone(), more: false, tag: "", took_ns: 0 } })
+    keep_looking(mut a)
+    assert a.asides.len() == 1
+    let _ = press(mut a, terminal.KEY_DOWN)
+    // The same connection stays selected when the order changes.
+    let _ = update(mut a, .Watched { which: 0, result: ResultSet { title: "", columns, rows: [rows[1].clone(), rows[0].clone()], more: false, tag: "", took_ns: 0 } })
+    assert a.watched[0].table.selected == 0
+    let _ = press(mut a, 'c')
+    let _ = press(mut a, 'y')
+    assert a.asides[1] is .Stop(42)
+    a.now_ns = 12_500_000_000
+    keep_looking(mut a)
+    assert a.asides[2] is .Look(0)
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.asides[3] is .Rest && a.panel is .None
+}
+
+test "CSV headers are read, whatever separates them" {
+    assert csv_header(std.bytes.of_str("a,\"b \"\"x\"\", c\",d\r\n1,2,3").view_of()) == .Some((["a", "b \"x\", c", "d"], ','))
+    assert csv_header(std.bytes.of_str("a;b\n").view_of()) == .Some((["a", "b"], ';'))
+    assert csv_header(std.bytes.of_str("a\tb,c\n").view_of()) == .Some((["a\tb", "c"], ','))
+    assert csv_header(std.bytes.of_str("\u{feff}id\n").view_of()) == .Some((["id"], ','))
+    assert csv_header(std.bytes.of_str("no end").view_of()) is .None && csv_header(std.bytes.of_str("\n").view_of()) is .None
+}
+
+test "importing shows what will happen first" {
+    let a = with_orders()
+    a.pane = .Tables
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, 'i')
+    write(mut a, "~/o.csv")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    if a.jobs[0] is .Peek { path, name, .. } { assert path == "~/o.csv" && name == "orders" } else { assert false }
+    done(mut a, .Peeked { path: "/o.csv", schema: "public", name: "orders", columns: ["Id", "nope"], between: ',' })
+    assert a.failed && a.confirm is .None
+    done(mut a, .Peeked { path: "/o.csv", schema: "public", name: "orders", columns: ["Id", "note"], between: ';' })
+    let _ = press(mut a, 'y')
+    assert asked(a) == "COPY \"public\".\"orders\" (\"id\", \"note\") FROM STDIN WITH (FORMAT csv, HEADER true, DELIMITER ';')"
+}
+
+test "every panel fits awkward sizes" {
+    for size in [(200u16, 60u16), (80, 24), (40, 10), (20, 5), (3, 3), (1, 1)] {
+        for panel in [Panel.Help, Panel.Queries, Panel.Plan, Panel.Json, Panel.Chart, Panel.Activity, Panel.Map, Panel.Change] {
+            let a = with_orders()
+            let _ = press(mut a, 't', terminal.MOD_CTRL)
+            a.grid = orders_grid()
+            a.grid.widths = [4, 4, 4]
+            open_panel(mut a, panel)
+            a.plan = read_plan(PLAN) ?? Plan {}
+            a.json = read_json("{\"a\":[1,2]}") ?? []
+            a.watched = [Grid {}, Grid {}, Grid {}]
+            a.map_table = 20
+            a.change = .Some(Change { row: 0, column: 0, tab: 0 })
+            assert screen(mut a, size.0, size.1).rt.grid.cols == size.0.to_u64()
+        }
+    }
+}

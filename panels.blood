@@ -1,0 +1,643 @@
+/// The questions in the bottom line, and the panels that open in place of the results.
+namespace blood_pg
+
+@derive(Copy, Eq, Show)
+pub enum Panel { None, Help, Queries, Plan, Json, Chart, Activity, Map, Change }
+
+/// Whether to run a query or explain it.
+@derive(Copy, Eq, Show)
+pub enum How { Run, Plan }
+
+/// A query waiting for its blanks to be filled in, one after the other.
+pub struct Filling { pub sql: str, pub lead: str, pub how: How, pub names: Vec<str>, pub at: u64 = 0 }
+
+pub enum AskKind {
+    /// A value for the current blank.
+    Blank
+    /// A name to keep the editor's query under.
+    Keep
+    /// What rows must contain.
+    Rows
+    /// A CSV file for this table.
+    Import { schema: str, name: str }
+}
+
+pub struct Ask { pub kind: AskKind, pub label: str, pub text: str }
+
+pub enum ConfirmKind {
+    Replace(str)
+    Forget(str)
+    Import { path: str, sql: str }
+    Stop(u32)
+}
+
+pub struct Confirm { pub kind: ConfirmKind, pub text: str }
+
+/// A cell being changed: `row` counts as in `Grid.rows`.
+pub struct Change {
+    pub row: u64
+    pub column: u64
+    pub tab: u64
+    pub null: bool = false
+    /// The statement to look at before it runs, once the new value is ready.
+    pub sql: str = ""
+}
+
+/// Whether the bottom line waits for an answer.
+pub fn asking(a: App) -> bool { a.ask is .Some(_) || a.confirm is .Some(_) || a.copying }
+
+/// Whether a panel takes the whole height, and the editor is hidden meanwhile.
+pub fn is_tall(p: Panel) -> bool { p is .Help | .Plan | .Activity | .Map }
+
+pub fn open_panel(mut a: App, p: Panel) {
+    close_panel(mut a)
+    a.completion = .None
+    a.panel = p
+    a.panel_table = tui.kit.TableState {}
+}
+
+pub fn close_panel(mut a: App) {
+    if a.panel is .Activity { a.asides.push(.Rest) }
+    if a.panel is .Change { a.change = .None }
+    a.panel = .None
+}
+
+priv fn is_function_key(ev: terminal.Event) -> bool {
+    let .Key { code, .. } = ev else { return false }
+    code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 9
+}
+
+/// The keys that work everywhere. F2 and F9 are handled before.
+priv fn function_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    if hit(ev, terminal.KEY_F1) {
+        toggle(mut a, .Help)
+    } else if hit(ev, terminal.KEY_F1 + 2) {
+        a.query_filter = ""
+        toggle(mut a, .Queries)
+    } else if hit(ev, terminal.KEY_F1 + 3) {
+        run_editor(mut a, false, .Plan)
+    } else if hit(ev, terminal.KEY_F1 + 4) || hit(ev, 'r', terminal.MOD_CTRL) {
+        run_editor(mut a, false, .Run)
+    } else if hit(ev, terminal.KEY_F1 + 5) {
+        run_editor(mut a, true, .Run)
+    } else if hit(ev, terminal.KEY_F1 + 6) {
+        a.watch_problem = ""
+        a.watched = [Grid {}, Grid {}, Grid {}]
+        a.looked_ns = 0
+        a.looking = false
+        toggle(mut a, .Activity)
+    } else if hit(ev, terminal.KEY_F1 + 7) {
+        if a.panel is .Map { close_panel(mut a) } else { open_map(mut a) }
+    } else {
+        return .None
+    }
+    .Redraw
+}
+
+priv fn toggle(mut a: App, p: Panel) { if a.panel == p { close_panel(mut a) } else { open_panel(mut a, p) } }
+
+/// Asks for the next blank, or starts the query when all are filled in.
+priv fn ask_blank(mut a: App) {
+    let .Some(f) = a.filling.clone() else { return }
+    if f.at < f.names.len() {
+        let count = if f.names.len() > 1 { " (${f.at + 1} of ${f.names.len()})" } else { "" }
+        a.ask = .Some(Ask { kind: .Blank, label: "${f.names[f.at]}$count", text: a.values.lookup(f.names[f.at]) ?? "" })
+        return
+    }
+    a.filling = .None
+    let sql = fill_blanks(f.sql, a.values)
+    launch(mut a, sql, f.lead, f.how)
+}
+
+priv fn ask_import(mut a: App) {
+    if a.read_only {
+        say(mut a, "This connection is read-only. Switch that off in the list of connections (F9, then w).", true)
+        return
+    }
+    if a.side_table.selected >= a.side.len() { return }
+    if a.side[a.side_table.selected] is .Table(i) {
+        let r = a.relations[i]
+        if r.kind != "r" && r.kind != "p" {
+            say(mut a, "${r.name} is not a table.", true)
+            return
+        }
+        let schema = r.schema.clone()
+        let name = r.name.clone()
+        a.ask = .Some(Ask { kind: .Import { schema, name: name.clone() }, label: "CSV file for $name", text: "" })
+    }
+}
+
+/// While typing what rows must contain, narrows them at once if they are all here.
+priv fn narrow(mut a: App) {
+    let .Some(ask) = a.ask.clone() else { return }
+    if ask.kind is .Rows && !a.grid.needs_server(a.grid.sort) {
+        let sort = a.grid.sort
+        rearrange(mut a, sort, ask.text)
+    }
+}
+
+priv fn answer(mut a: App, ask: Ask) {
+    a.ask = .None
+    match ask.kind {
+        .Blank => {
+            if a.filling.clone() is .Some(f) {
+                a.values.insert(f.names[f.at].clone(), ask.text.clone())
+                f.at += 1
+                a.filling = .Some(f)
+                ask_blank(mut a)
+            }
+        },
+        .Rows => {
+            let sort = a.grid.sort
+            if ask.text != a.grid.find { rearrange(mut a, sort, ask.text) }
+        },
+        .Import { schema, name } => {
+            if ask.text.trim().is_empty() || !free(mut a) { return }
+            say(mut a, "", false)
+            start(mut a, .Peek { path: ask.text.trim(), schema: schema.clone(), name: name.clone() })
+        },
+        .Keep => {
+            let name = ask.text.trim()
+            if name.is_empty() { return }
+            for q in a.queries {
+                if q.name == name {
+                    a.confirm = .Some(Confirm { kind: .Replace(name.clone()), text: "There is a query called $name already. Replace it?" })
+                    return
+                }
+            }
+            keep(mut a, name)
+        },
+    }
+}
+
+priv fn keep(mut a: App, name: str) {
+    let sql = a.editor.text()
+    a.queries.retain { q => q.name != name }
+    a.queries.push(NamedQuery { place: a.address.clone(), name: name.clone(), sql: sql.clone() })
+    a.queries.sort_by { x, y => x.name.lower().cmp(y.name.lower()) }
+    a.query_change = .Some((name.clone(), .Some(sql)))
+    say(mut a, "Kept as $name. F3 lists your queries.", false)
+}
+
+priv fn agree(mut a: App, kind: ConfirmKind) {
+    match kind {
+        .Replace(name) => keep(mut a, name),
+        .Forget(name) => {
+            a.queries.retain { q => q.name != name }
+            a.query_change = .Some((name.clone(), .None))
+            say(mut a, "Removed $name", false)
+        },
+        .Import { path, sql } => {
+            if !free(mut a) { return }
+            say(mut a, "", false)
+            start(mut a, .Import { path: path.clone(), sql: sql.clone() })
+        },
+        .Stop(pid) => a.asides.push(.Stop(pid)),
+    }
+}
+
+priv fn ask_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if a.copying {
+        a.copying = false
+        copy(mut a, code)
+    } else if a.confirm.clone() is .Some(c) {
+        if code == 'y' {
+            a.confirm = .None
+            agree(mut a, c.kind)
+        } else if code == 'n' || code == terminal.KEY_ESCAPE {
+            a.confirm = .None
+        }
+    } else if a.ask.clone() is .Some(ask) {
+        if code == terminal.KEY_ESCAPE {
+            a.ask = .None
+            a.filling = .None
+            if ask.kind is .Rows && !a.grid.find.is_empty() && !a.grid.needs_server(a.grid.sort) {
+                let sort = a.grid.sort
+                rearrange(mut a, sort, "")
+            }
+        } else if code == terminal.KEY_ENTER {
+            answer(mut a, ask)
+        } else if edit_line(ask.text, code, mods) is .Some(text) {
+            ask.text = text.clone()
+            a.ask = .Some(ask)
+            narrow(mut a)
+        }
+    }
+    .Redraw
+}
+
+/// Copies what the letter `code` stands for.
+priv fn copy(mut a: App, code: u32) {
+    let .Some(r) = a.grid.at() else { return }
+    let row = a.grid.rows[r].clone()
+    let done: Option<(str, str)> = if code == 'c' { .Some(("cell", a.grid.cell() ?? "")) }
+        else if code == 'r' { .Some(("row", row_as_text(row))) }
+        else if code == 'j' { .Some(("row as JSON", row_as_json(a.grid.columns, row))) }
+        else if code == 'i' { .Some(("row as INSERT", row_as_insert(a.catalog, a.grid, row))) }
+        else { .None }
+    if done is .Some(_) { a.copied = done.clone() }
+}
+
+/// The keys that act on the selected cell, in the grid. Says whether it was one.
+priv fn cell_key(mut a: App, ev: terminal.Event) -> bool {
+    if hit(ev, 'b') || hit(ev, terminal.KEY_BACKSPACE) {
+        go_back(mut a)
+    } else if a.grid.at() is .None {
+        return false
+    } else if hit(ev, 'c') {
+        a.copying = true
+    } else if hit(ev, 'f') {
+        follow(mut a)
+    } else if hit(ev, 'v') {
+        open_json(mut a)
+    } else if hit(ev, 'e') {
+        begin_change(mut a)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn open_json(mut a: App) {
+    let text = a.grid.cell() ?? ""
+    let .Some(lines) = read_json(text) else {
+        say(mut a, "This value is not JSON. Enter shows the whole row.", false)
+        return
+    }
+    open_panel(mut a, .Json)
+    a.json_folded = Set.new()
+    // A large value starts out folded.
+    if lines.len() > 300 { for i in 1..lines.len() { if lines[i].count > 0 { let _ = a.json_folded.insert(i) } } }
+    a.json = lines.clone()
+    a.json_source = text
+}
+
+/// The lines that are not inside a folded one.
+pub fn json_shown(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < a.json.len() {
+        out.push(i)
+        i = if a.json_folded.contains(i) { a.json[i].end } else { i + 1 }
+    }
+    out
+}
+
+priv fn json_key(mut a: App, ev: terminal.Event) -> bool {
+    let shown = json_shown(a)
+    if a.panel_table.selected >= shown.len() { return false }
+    let at = shown[a.panel_table.selected]
+    let folded = a.json_folded.contains(at)
+    let has = a.json[at].count > 0
+    if hit(ev, terminal.KEY_ENTER) || hit(ev, ' ') {
+        if has { if folded { let _ = a.json_folded.remove(at) } else { let _ = a.json_folded.insert(at) } }
+    } else if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') {
+        let _ = a.json_folded.remove(at)
+    } else if hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') {
+        if has && !folded {
+            let _ = a.json_folded.insert(at)
+        } else {
+            // To what it is inside of.
+            for back in 1..a.panel_table.selected + 1 {
+                let row = a.panel_table.selected - back
+                if a.json[shown[row]].depth < a.json[at].depth {
+                    a.panel_table.select(row, shown.len(), a.panel_rows)
+                    break
+                }
+            }
+        }
+    } else if hit(ev, 'c') {
+        let l = a.json[at]
+        let text = if l.kind is .Str { l.text.clone() } else { a.json_source[l.from..l.to].clone() }
+        a.copied = .Some(("value", text))
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn open_chart(mut a: App) {
+    if a.grid.view.is_empty() { return }
+    let .Some(column) = value_column(a.grid.columns, a.grid.column, 1) else {
+        say(mut a, "A chart needs a column with numbers.", true)
+        return
+    }
+    open_panel(mut a, .Chart)
+    a.chart_column = column
+}
+
+priv fn chart_key(mut a: App, ev: terminal.Event) -> bool {
+    let n = a.grid.columns.len()
+    if n == 0 { return false }
+    if hit(ev, 'p') || hit(ev, ' ') {
+        a.chart_line = !a.chart_line
+    } else if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') {
+        a.chart_column = value_column(a.grid.columns, a.chart_column + 1, 1) ?? a.chart_column
+    } else if hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') {
+        a.chart_column = value_column(a.grid.columns, a.chart_column + n - 1, n - 1) ?? a.chart_column
+    } else {
+        return false
+    }
+    true
+}
+
+/// Opens the map around the selected table, or the one with the most connections.
+priv fn open_map(mut a: App) {
+    let start: Option<u32> = .None
+    if a.pane is .Tables && a.side_table.selected < a.side.len() {
+        if a.side[a.side_table.selected] is .Table(i) {
+            if a.catalog.named(a.relations[i].schema, a.relations[i].name) is .Some(o) { start = .Some(a.catalog.objects[o].oid) }
+        }
+    }
+    if start is .None { start = busiest(a.catalog) }
+    let .Some(table) = start else {
+        say(mut a, "There are no foreign keys, so there is nothing to map. Select a table to map it anyway.", true)
+        return
+    }
+    open_panel(mut a, .Map)
+    a.map_table = table
+    a.map_side = 1
+    a.map_back = []
+}
+
+/// The tables on the side of the map that is selected.
+pub fn map_list(a: App) -> Vec<Neighbour> {
+    if a.map_side == 0 { referring(a.catalog, a.map_table) } else if a.map_side == 2 { referred(a.catalog, a.map_table) } else { [] }
+}
+
+priv fn map_key(mut a: App, ev: terminal.Event) -> bool {
+    let list = map_list(a)
+    let at = a.panel_table.selected
+    let chosen = if at < list.len() { list[at].table } else { a.map_table }
+    if hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') || hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') {
+        let old = a.map_side
+        if hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') { if old > 0 { a.map_side -= 1 } } else if old < 2 { a.map_side += 1 }
+        // There is no way to a side without tables.
+        if a.map_side != 1 && map_list(a).is_empty() { a.map_side = old }
+        if a.map_side != old { a.panel_table = tui.kit.TableState {} }
+    } else if hit(ev, terminal.KEY_ENTER) {
+        if chosen != a.map_table {
+            a.map_back.push(a.map_table)
+            a.map_table = chosen
+            a.map_side = 1
+            a.panel_table = tui.kit.TableState {}
+        }
+    } else if hit(ev, 'b') || hit(ev, terminal.KEY_BACKSPACE) {
+        if (try a.map_back.pop()).ok() is .Some(table) {
+            a.map_table = table
+            a.map_side = 1
+            a.panel_table = tui.kit.TableState {}
+        }
+    } else if hit(ev, 'o') {
+        if a.catalog.relation(chosen) is .Some(o) {
+            if !free(mut a) { return true }
+            let r = Relation { schema: a.catalog.objects[o].schema.clone(), name: a.catalog.objects[o].name.clone(), kind: "r" }
+            close_panel(mut a)
+            a.pane = .Results
+            run_query(mut a, browse_sql(r), "${r.schema}.${r.name}")
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+/// Asks for the list on screen again when it is two seconds old. Called for every frame.
+pub fn keep_looking(mut a: App) {
+    if !(a.panel is .Activity) || a.looking { return }
+    if a.looked_ns != 0 && a.now_ns < a.looked_ns + 2_000_000_000 { return }
+    a.looking = true
+    a.looked_ns = a.now_ns
+    a.asides.push(.Look(a.watch))
+}
+
+priv fn take_watched(mut a: App, which: u64, move result: ResultSet) {
+    a.looking = false
+    if !(a.panel is .Activity) || which >= a.watched.len() { return }
+    a.watch_problem = ""
+    let old = std.mem.replace(mut a.watched[which], Grid {})
+    let ResultSet { columns, rows, .. } = move result
+    let g = Grid { widths: column_widths(columns, rows), columns, rows, column: old.column, left: old.left, table: old.table }
+    arrange(mut g)
+    // Stay on the same connection or table, wherever it is now.
+    if old.at() is .Some(r) {
+        let key = if which == 2 { 1u64 } else { 0 }
+        for i in 0..g.rows.len() { if g.rows[i][0] == old.rows[r][0] && g.rows[i][key] == old.rows[r][key] {
+            g.table.select(i, g.rows.len(), a.panel_rows)
+            break
+        } }
+    }
+    a.watched[which] = move g
+}
+
+priv fn activity_key(mut a: App, ev: terminal.Event) -> bool {
+    let next = a.watch
+    if hit(ev, '1') { next = 0 } else if hit(ev, '2') { next = 1 } else if hit(ev, '3') { next = 2 } else if hit(ev, terminal.KEY_TAB) { next = (a.watch + 1) % 3 }
+    else if hit(ev, 'c') {
+        let g = a.watched[a.watch]
+        if a.watch == 2 { return true }
+        if g.at() is .Some(r) {
+            let pid = std.num.parse_u32(g.rows[r][0].clone() ?? "") ?? 0
+            let own = if pid == a.pid { " It is the one you started here." } else { "" }
+            if pid != 0 { a.confirm = .Some(Confirm { kind: .Stop(pid), text: "Cancel what connection $pid is doing?$own" }) }
+        }
+        return true
+    } else if hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') {
+        if a.watched[a.watch].column > 0 { a.watched[a.watch].column -= 1 }
+        return true
+    } else if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') {
+        if a.watched[a.watch].column + 1 < a.watched[a.watch].columns.len() { a.watched[a.watch].column += 1 }
+        return true
+    } else {
+        return a.watched[a.watch].table.handle_key(ev, a.watched[a.watch].view.len(), a.panel_rows)
+    }
+    if next != a.watch {
+        a.watch = next
+        // An answer that is still on its way is for the other list.
+        a.looking = false
+        a.looked_ns = 0
+    }
+    true
+}
+
+/// The named queries that match what was typed.
+pub fn matching_queries(a: App) -> Vec<u64> {
+    let needle = a.query_filter.lower()
+    let out: Vec<u64> = []
+    for i in 0..a.queries.len() { if needle.is_empty() || a.queries[i].name.lower().contains(needle) || a.queries[i].sql.lower().contains(needle) { out.push(i) } }
+    out
+}
+
+priv fn take_query(mut a: App, row: u64) {
+    let found = matching_queries(a)
+    if row >= found.len() { return }
+    let sql = a.queries[found[row]].sql.clone()
+    put_text(mut a, sql)
+    a.recalled = .None
+    close_panel(mut a)
+    a.pane = .Editor
+}
+
+priv fn queries_key(mut a: App, ev: terminal.Event) -> bool {
+    let .Key { code, mods, .. } = ev else { return false }
+    let found = matching_queries(a)
+    let row = a.panel_table.selected
+    if code == terminal.KEY_ENTER {
+        take_query(mut a, row)
+    } else if hit(ev, 'd', terminal.MOD_CTRL) {
+        if row < found.len() {
+            let name = a.queries[found[row]].name.clone()
+            a.confirm = .Some(Confirm { kind: .Forget(name.clone()), text: "Remove the query $name?" })
+        }
+    } else if edit_line(a.query_filter, code, mods) is .Some(text) {
+        a.query_filter = text.clone()
+        a.panel_table = tui.kit.TableState {}
+    } else {
+        return false
+    }
+    true
+}
+
+/// How many lines the panel can select from.
+priv fn panel_count(a: App) -> u64 {
+    match a.panel {
+        .Queries => matching_queries(a).len(),
+        .Plan => a.plan.steps.len(),
+        .Json => json_shown(a).len(),
+        // Bars scroll as a whole, so there is a first bar rather than a selected one.
+        .Chart => if a.chart_line { 1 } else if a.grid.view.len() > a.panel_rows { a.grid.view.len() - a.panel_rows + 1 } else { 1 },
+        .Map => map_list(a).len(),
+        .Help => HELP.len(),
+        .None | .Change | .Activity => 0,
+    }
+}
+
+priv fn panel_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let .Key { kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if hit(ev, terminal.KEY_ESCAPE) || (hit(ev, 'q') && !(a.panel is .Queries)) {
+        close_panel(mut a)
+        return .Redraw
+    }
+    let done = match a.panel {
+        .Queries => queries_key(mut a, ev),
+        .Json => json_key(mut a, ev),
+        .Chart => chart_key(mut a, ev),
+        .Map => map_key(mut a, ev),
+        .Activity => activity_key(mut a, ev),
+        _ => false,
+    }
+    if done { return .Redraw }
+    let count = panel_count(a)
+    if a.panel_table.handle_key(ev, count, a.panel_rows) { .Redraw } else { .None }
+}
+
+priv fn panel_wheel(mut a: App, step: i64) -> tui.Action {
+    if a.panel is .Activity {
+        let _ = a.watched[a.watch].table.move_by(step, a.watched[a.watch].view.len(), a.panel_rows)
+    } else {
+        let count = panel_count(a)
+        let _ = a.panel_table.move_by(step, count, a.panel_rows)
+    }
+    .Redraw
+}
+
+priv fn pick_panel(mut a: App, row: u64) {
+    if asking(a) { return }
+    if a.panel is .Activity {
+        a.watched[a.watch].table.select(row, a.watched[a.watch].view.len(), a.panel_rows)
+        return
+    }
+    let again = a.panel_table.selected == row
+    let count = panel_count(a)
+    a.panel_table.select(row, count, a.panel_rows)
+    if again && a.panel is .Queries { take_query(mut a, row) }
+}
+
+/// Opens the selected cell for changes, if it can be told which row of which table it is.
+priv fn begin_change(mut a: App) {
+    if a.read_only {
+        say(mut a, "This connection is read-only. Switch that off in the list of connections (F9, then w).", true)
+        return
+    }
+    if !free(mut a) { return }
+    if change_sql(a.catalog, a.grid, .None) is .Err(why) {
+        say(mut a, "$why.", true)
+        return
+    }
+    let old = a.grid.cell()
+    open_panel(mut a, .Change)
+    a.change = .Some(Change { row: a.grid.at() ?? 0, column: a.grid.column, tab: a.tab, null: old is .None })
+    a.change_text = tui.TextInputState.multiline()
+    let _ = a.change_text.insert(old ?? "")
+    say(mut a, "", false)
+}
+
+priv fn change_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    let .Some(c) = a.change.clone() else {
+        close_panel(mut a)
+        return .Redraw
+    }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if !c.sql.is_empty() {
+        if code == 'y' && !a.busy && !a.cancelling {
+            a.panel = .None
+            say(mut a, "", false)
+            start(mut a, .Change { sql: c.sql.clone() })
+        } else if code == 'n' || code == terminal.KEY_ESCAPE {
+            c.sql = ""
+            a.change = .Some(c)
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_ESCAPE {
+        close_panel(mut a)
+    } else if code == terminal.KEY_ENTER && (mods & (terminal.MOD_ALT | terminal.MOD_SHIFT)) != 0 {
+        let _ = a.change_text.insert("\n")
+        c.null = false
+        a.change = .Some(c)
+    } else if code == terminal.KEY_ENTER {
+        let value: Option<str> = if c.null { .None } else { .Some(a.change_text.text()) }
+        if value == a.grid.cell() {
+            say(mut a, "It has that value already.", false)
+            return .Redraw
+        }
+        match change_sql(a.catalog, a.grid, value) {
+            .Ok(sql) => {
+                c.sql = sql.clone()
+                a.change = .Some(c)
+            },
+            .Err(why) => say(mut a, "$why.", true),
+        }
+    } else if hit(ev, 'n', terminal.MOD_CTRL) {
+        c.null = !c.null
+        a.change = .Some(c)
+    } else {
+        let before = a.change_text.text()
+        let _ = a.change_text.handle_key(tui.KeyEvent { code, mods, kind })
+        // Typing something means it is not NULL.
+        if c.null && a.change_text.text() != before {
+            c.null = false
+            a.change = .Some(c)
+        }
+    }
+    .Redraw
+}
+
+/// Shows the cell as the server now has it.
+priv fn finish_change(mut a: App, value: Vec<Option<str>>) {
+    let .Some(c) = std.mem.replace(mut a.change, .None) else { return }
+    if value.is_empty() {
+        say(mut a, "Nothing was changed: the row is gone, or someone else has changed it. Run the query again to see.", true)
+        return
+    }
+    if c.row < a.grid.rows.len() && c.column < a.grid.columns.len() {
+        a.grid.rows[c.row][c.column] = value[0].clone()
+        let widths = column_widths(a.grid.columns, [a.grid.rows[c.row].clone()])
+        a.grid.widths[c.column] = std.num.max(a.grid.widths[c.column], widths[c.column])
+    }
+    say(mut a, if a.tx is .Open { "Changed 1 row. COMMIT keeps it, because a transaction is open." } else { "Changed 1 row" }, false)
+}

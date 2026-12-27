@@ -7,13 +7,32 @@ pub const PAGE: u64 = 500
 
 pub enum Job {
     /// Run what the user wrote, or a query made for them, and call the result `title`.
-    Run { sql: str, title: str }
+    /// `lead` is what stands before it in the editor, to count lines from.
+    Run { sql: str, title: str, lead: str }
     /// Read the next page of the open result.
     More
     /// List the tables again.
     Tables
     /// Write the open result to a CSV file: the rows on screen, then those still unread.
     Export { path: str, replace: bool, columns: Vec<str>, rows: Vec<Vec<Option<str>>> }
+    /// Run an `UPDATE` of a single row, and undo it unless it changed exactly one.
+    Change { sql: str }
+    /// Read the column names of a CSV file that is to go into the table `schema.name`.
+    Peek { path: str, schema: str, name: str }
+    /// Send a CSV file to the `COPY` statement `sql`.
+    Import { path: str, sql: str }
+    /// Explain a query, running it when `run` is set.
+    Plan { sql: str, lead: str, run: bool }
+}
+
+/// Work for the connection that watches the server, so that it goes on while a query runs.
+pub enum Aside {
+    /// Read list `which`: queries, locks or table sizes.
+    Look(u64)
+    /// Cancel what connection `pid` is doing.
+    Stop(u32)
+    /// Nobody is looking any more.
+    Rest
 }
 
 pub struct Relation {
@@ -26,6 +45,10 @@ pub struct Relation {
 pub struct Column {
     pub name: str
     pub numeric: bool
+    pub type_oid: u32 = 0
+    /// The table and column it comes straight from, or 0.
+    pub table: u32 = 0
+    pub number: u64 = 0
 }
 
 pub struct ResultSet {
@@ -55,6 +78,18 @@ pub enum Msg {
     Exported { path: str, rows: u64 }
     /// There is a file with that name already, so nothing was written.
     ExportExists
+    /// The changed cell as it is now, or nothing when no row matched.
+    Changed(Vec<Option<str>>)
+    /// The column names in a CSV file, and what separates them.
+    Peeked { path: str, schema: str, name: str, columns: Vec<str>, between: u8 }
+    Imported { path: str, rows: u64 }
+    /// The plan as JSON.
+    Planned(str)
+    /// One of the lists about the server.
+    Watched { which: u64, result: ResultSet }
+    WatchFailed(str)
+    /// Something to tell about cancelling another connection's query.
+    Told { note: str, failed: bool }
     /// Nothing was written. `more` says whether the unread rows can still be read.
     ExportFailed { why: str, more: bool }
     /// A job ended without a result.
@@ -70,6 +105,8 @@ pub enum Msg {
     PickEditor
     PickPast(u64)
     PickSuggestion(u64)
+    PickTab(u64)
+    PickPanel(u64)
 }
 
 /// A cursor left open because its result has more rows.
@@ -93,13 +130,13 @@ pub fn describe_sql(r: Relation) -> str {
 pub fn browse_sql(r: Relation) -> str { "SELECT * FROM ${quoted(r.schema)}.${quoted(r.name)}" }
 
 /// Explains `e`. `sql` is what the user ran, which the server's position points into, `shift`
-/// characters late.
-pub fn explain(e: pg.Error, sql: str, shift: u64) -> str {
+/// characters late. `lead` is what stands before `sql` in the editor.
+pub fn explain(e: pg.Error, sql: str, shift: u64, lead: str = "") -> str {
     match e {
         .Server(s) => {
             let out = "${s.severity} ${s.code}: ${s.message}"
             if s.position.to_u64() > shift {
-                let (line, column) = line_and_column(sql, s.position.to_u64() - shift)
+                let (line, column) = line_and_column("$lead$sql", characters(lead) + s.position.to_u64() - shift)
                 out.push(" (line $line, column $column)")
             }
             if !s.detail.is_empty() { out.push("\n${s.detail}") }
@@ -134,7 +171,7 @@ priv fn is_numeric(oid: u32) -> bool {
 
 priv fn to_columns(fields: Vec<pg.FieldDesc>) -> Vec<Column> {
     let out: Vec<Column> = []
-    for f in fields { out.push(Column { name: f.name.clone(), numeric: is_numeric(f.type_oid) }) }
+    for f in fields { out.push(Column { name: f.name.clone(), numeric: is_numeric(f.type_oid), type_oid: f.type_oid, table: f.table_oid, number: std.num.max<i16>(f.col_attr, 0).to_u64() }) }
     out
 }
 
@@ -279,18 +316,107 @@ priv fn export(mut c: pg.Conn, mut cursor: Cursor, target: str, replace: bool, c
     }
 }
 
+/// Runs an `UPDATE` that must change exactly one row, inside the user's transaction if they have
+/// one open.
+priv fn change_row(mut c: pg.Conn, mut cursor: Cursor, sql: str) -> Msg needs { std.sys.Net, std.sys.Poll } {
+    let own = true
+    try {
+        close_cursor(mut c, mut cursor)?
+        own = c.tx_status() is .Idle
+        let _ = c.simple_query(if own { "BEGIN" } else { "SAVEPOINT blood_pg_change" })?
+        let rows: Vec<Vec<Option<str>>> = []
+        for result in c.simple_query(sql)? { rows = to_rows(result.rows) }
+        if rows.len() == 1 {
+            let _ = c.simple_query(if own { "COMMIT" } else { "RELEASE SAVEPOINT blood_pg_change" })?
+            return .Changed(rows[0].clone())
+        }
+        let _ = c.simple_query(if own { "ROLLBACK" } else { "ROLLBACK TO SAVEPOINT blood_pg_change" })?
+        Msg.Changed([])
+    } catch {
+        e => {
+            if !c.is_closed() && !(c.tx_status() is .Idle) { let _ = try c.simple_query(if own { "ROLLBACK" } else { "ROLLBACK TO SAVEPOINT blood_pg_change" }) }
+            Msg.Failed(explain(e, "", std.u64.MAX))
+        }
+    }
+}
+
+/// Reads the first line of a CSV file.
+priv fn peek(path: str, schema: str, name: str) -> Msg needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let head = std.bytes.Bytes.new()
+        while head.len() < 1_000_000 {
+            if std.sys.Fs.read_some(file, mut head)? == 0 { break }
+            if csv_header(head.view_of()) is .Some((columns, between)) {
+                return .Peeked { path: path.clone(), schema: schema.clone(), name: name.clone(), columns: columns.clone(), between }
+            }
+        }
+        // A file of one line may lack the line break.
+        head.push_str("\n")
+        match csv_header(head.view_of()) {
+            .Some((columns, between)) => Msg.Peeked { path: path.clone(), schema: schema.clone(), name: name.clone(), columns: columns.clone(), between },
+            .None => Msg.Failed("$path has no line with column names, or is not UTF-8 text"),
+        }
+    } catch { std.sys.IoError { kind, .. } => Msg.Failed("Cannot read $path: $kind") }
+}
+
+/// Sends the file to the server piece by piece. `COPY` takes all rows or none.
+priv fn import(mut c: pg.Conn, mut cursor: Cursor, path: str, sql: str, stop: std.sync.Atomic<bool>) -> Msg needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let trouble = ""
+    try {
+        close_cursor(mut c, mut cursor)?
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let rows = c.copy_in(sql) { mut out =>
+            if stop.load(.Acquire) {
+                trouble = "Import cancelled"
+                fail Stopped {}
+            }
+            let part = std.bytes.Bytes.new()
+            let got = try { std.sys.Fs.read_some(file, mut part)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    trouble = "Cannot read $path: $kind"
+                    fail Stopped {}
+                }
+            }
+            for b in part.view_of() { out.push(b) }
+            got > 0
+        }?
+        Msg.Imported { path: path.clone(), rows }
+    } catch {
+        std.sys.IoError { kind, .. } => Msg.Failed("Cannot read $path: $kind"),
+        Stopped { .. } => Msg.Failed("$trouble. No rows were added."),
+        failure => Msg.Failed("${explain(failure, "", std.u64.MAX)}\nNo rows were added."),
+    }
+}
+
 /// Does one job and says how it went.
 priv fn do_job(mut c: pg.Conn, mut cursor: Cursor, job: Job, stop: std.sync.Atomic<bool>) -> Msg needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     match job {
-        .Run { sql, title } => try {
+        .Run { sql, title, lead } => try {
             close_cursor(mut c, mut cursor)?
             .Result(run_sql(mut c, mut cursor, sql, title)?)
         } catch {
             e => {
                 let shift = if cursor is .None { 0 } else { DECLARE.len() }
                 abandon(mut c, mut cursor)
-                Msg.Failed(explain(e, sql, shift))
+                Msg.Failed(explain(e, sql, shift, lead))
             }
+        },
+        .Change { sql } => change_row(mut c, mut cursor, sql),
+        .Peek { path, schema, name } => peek(path, schema, name),
+        .Import { path, sql } => import(mut c, mut cursor, path, sql, stop),
+        .Plan { sql, lead, run } => {
+            let start = if run { "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " } else { "EXPLAIN (FORMAT JSON) " }
+            try {
+                close_cursor(mut c, mut cursor)?
+                let text = ""
+                for result in c.simple_query("$start$sql")? {
+                    for row in to_rows(result.rows) { if !row.is_empty() { text.push(row[0].clone() ?? "") } }
+                }
+                .Planned(text)
+            } catch { e => Msg.Failed(explain(e, sql, start.len(), lead)) }
         },
         .Export { path, replace, columns, rows } => export(mut c, mut cursor, path, replace, columns, rows, stop),
         .More => try {
@@ -382,6 +508,77 @@ pub fn serve(config: pg.Config, jobs: std.sync.Channel<Job>, stop: std.sync.Atom
         // Reconnect only when there is something to do, so a stopped server is left alone.
         waiting = (try jobs.recv()).ok()
         if waiting is .None { return }
+    }
+}
+
+/// The lists about the server. None of them waits for a lock.
+priv const WATCH_SQL: [str; 3] = [
+    r#"SELECT pid, usename AS "user", datname AS "database", coalesce(state, '') AS state,
+  coalesce(pg_catalog.date_trunc('second', pg_catalog.clock_timestamp() - CASE WHEN state = 'active' THEN query_start ELSE state_change END)::text, '') AS "for",
+  coalesce(pg_catalog.array_to_string(pg_catalog.pg_blocking_pids(pid), ', '), '') AS "blocked by",
+  CASE WHEN state = 'active' THEN coalesce(wait_event_type || ': ' || wait_event, '') ELSE '' END AS "waits for", pg_catalog.left(query, 500) AS query
+FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_catalog.pg_backend_pid()
+ORDER BY state = 'active' DESC NULLS LAST, query_start"#,
+    r#"SELECT l.pid, a.usename AS "user", CASE WHEN l.granted THEN 'held' ELSE 'waiting' END AS state,
+  coalesce(n.nspname || '.' || c.relname, l.locktype) AS "on", l.mode, pg_catalog.left(a.query, 500) AS query
+FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+  LEFT JOIN pg_catalog.pg_class c ON c.oid = l.relation LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE l.pid <> pg_catalog.pg_backend_pid() AND l.locktype <> 'virtualxid'
+  AND (l.database IS NULL OR l.database = 0 OR l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()))
+ORDER BY l.granted, l.pid, 4 LIMIT 500"#,
+    r#"SELECT n.nspname AS schema, c.relname AS "table", pg_catalog.pg_size_pretty(pg_catalog.pg_total_relation_size(c.oid)) AS total,
+  pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) AS data, pg_catalog.pg_size_pretty(pg_catalog.pg_indexes_size(c.oid)) AS indexes,
+  CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::int8 END AS "rows, about", s.seq_scan AS "full reads", s.idx_scan AS "index reads", s.n_dead_tup AS "dead rows"
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_stat_all_tables s ON s.relid = c.oid
+WHERE c.relkind IN ('r', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+ORDER BY pg_catalog.pg_total_relation_size(c.oid) DESC NULLS LAST LIMIT 500"#,
+]
+
+/// Does one aside.
+priv fn do_aside(mut c: pg.Conn, ask: Aside) -> Msg needs { std.sys.Net, std.sys.Poll } {
+    match ask {
+        .Rest => Msg.Told { note: "", failed: false },
+        .Look(which) => try {
+            let results = c.simple_query(WATCH_SQL[which])?
+            Msg.Watched { which, result: ResultSet { title: "", columns: to_columns(results[0].fields), rows: to_rows(results[0].rows), more: false, tag: "", took_ns: 0 } }
+        } catch { e => {
+            let why = explain(e, "", std.u64.MAX)
+            // 55P03: someone holds a lock on one of the tables.
+            Msg.WatchFailed(if why.contains("55P03") { "A table is locked at the moment, so the sizes cannot be read. The locks are under 2." } else { why })
+        } },
+        .Stop(pid) => try {
+            let done = false
+            for result in c.simple_query("SELECT pg_catalog.pg_cancel_backend($pid)")? { for row in to_rows(result.rows) { done = row[0] == .Some("t") } }
+            Msg.Told { note: if done { "Asked connection $pid to cancel its query" } else { "Connection $pid is gone already" }, failed: false }
+        } catch { e => Msg.Told { note: "Cannot cancel: ${explain(e, "", std.u64.MAX)}", failed: true } },
+    }
+}
+
+/// Reads the lists about the server, over a connection that is only open while someone looks.
+pub fn serve_asides(config: pg.Config, asks: std.sync.Channel<Aside>, news: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys }
+{
+    let own = config.clone()
+    // Table sizes need a lock, so give up soon rather than wait behind someone else's.
+    own.options = "${config.options} -c lock_timeout=1000 -c statement_timeout=10000"
+    while (try asks.recv()).ok() is .Some(first) {
+        if first is .Rest { continue }
+        let conn = pg.connect(own) catch {
+            e => {
+                let _ = news.send(.WatchFailed(explain(e, "", std.u64.MAX)))
+                let _ = waker.wake()
+                continue
+            }
+        }
+        let next: Option<Aside> = .Some(first.clone())
+        while !conn.is_closed() {
+            let .Some(ask) = next.clone() else { break }
+            if ask is .Rest { break }
+            let _ = news.send(do_aside(mut conn, ask))
+            let _ = waker.wake()
+            next = (try asks.recv()).ok()
+        }
+        conn.close()
     }
 }
 

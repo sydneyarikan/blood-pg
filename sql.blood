@@ -142,3 +142,155 @@ pub fn line_and_column(sql: str, position: u64) -> (u64, u64) {
     }
     (line, column)
 }
+
+/// Past the word, text, comment or single character at `at`.
+priv fn piece(sql: str, at: u64) -> u64 {
+    let past = comment_end(sql, at)
+    if past > at { return past }
+    let b = sql.byte(at)
+    if b == '\'' || b == '"' { return quote_end(sql, at, false) }
+    if b == '$' { return dollar_end(sql, at) }
+    if !is_word_byte(b) { return at + 1 }
+    let i = at
+    while i < sql.len() && is_word_byte(sql.byte(i)) { i += 1 }
+    if i < sql.len() && sql.byte(i) == '\'' && sql[at..i].lower() == "e" { return quote_end(sql, i, true) }
+    i
+}
+
+/// Where each statement of `sql` starts and ends, with its semicolon. Comments alone are none.
+pub fn statements(sql: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: Option<u64> = .None
+    // Whether there is more than comments, and the words that tell a function's body.
+    let real = false
+    let words: u64 = 0
+    let creates = false
+    let routine = false
+    let blocks: u64 = 0
+    let parens: u64 = 0
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        if start is .None { start = .Some(i) }
+        let end = piece(sql, i)
+        if b == ';' && parens == 0 && blocks == 0 {
+            if real { out.push((start ?? i, end)) }
+            start = .None
+            real = false
+            words = 0
+            creates = false
+            routine = false
+        } else if comment_end(sql, i) == i {
+            real = true
+            if b == '(' { parens += 1 }
+            if b == ')' && parens > 0 { parens -= 1 }
+            if is_word_start(b) {
+                let word = sql[i..end].lower()
+                words += 1
+                if words == 1 { creates = word == "create" }
+                if creates && words <= 4 && (word == "function" || word == "procedure") { routine = true }
+                // `BEGIN ATOMIC ... END` holds statements of its own.
+                if routine && (word == "begin" || (word == "case" && blocks > 0)) { blocks += 1 }
+                if word == "end" && blocks > 0 { blocks -= 1 }
+            }
+        }
+        i = end
+    }
+    if real {
+        let end = sql.len()
+        while end > 0 && is_space(sql.byte(end - 1)) { end -= 1 }
+        out.push((start ?? 0, end))
+    }
+    out
+}
+
+/// The statement the caret is in or just behind. Between two statements it answers `None`,
+/// because running the wrong one could do harm.
+pub fn statement_at(sql: str, caret: u64) -> Option<(u64, u64)> {
+    let all = statements(sql)
+    if all.len() == 1 { return .Some(all[0]) }
+    for i in 0..all.len() {
+        let (start, end) = all[i]
+        if caret < start { return .None }
+        if caret <= end || i + 1 == all.len() { return .Some(all[i]) }
+        // Behind it on the same line.
+        if caret < all[i + 1].0 && !sql[end..caret].clone().contains("\n") { return .Some(all[i]) }
+    }
+    .None
+}
+
+/// A place in a query to fill in, written `{{name}}`.
+@derive(Eq)
+pub struct Blank {
+    pub name: str
+    pub start: u64
+    pub end: u64
+    /// The quote around it, `e` for an `E'...'` text, or 0 for none.
+    pub inside: u8
+}
+
+/// The blank at `at`, if one starts there. Names look like words, so that arrays such as
+/// `'{{1,2},{3,4}}'` are left alone.
+priv fn blank_at(sql: str, at: u64, inside: u8) -> Option<Blank> {
+    if at + 4 >= sql.len() || sql.byte(at) != '{' || sql.byte(at + 1) != '{' { return .None }
+    let i = at + 2
+    while i < sql.len() && (is_word_byte(sql.byte(i)) || sql.byte(i) == ' ' || sql.byte(i) == '-') { i += 1 }
+    if i + 1 >= sql.len() || sql.byte(i) != '}' || sql.byte(i + 1) != '}' { return .None }
+    let name = sql[at + 2..i].clone().trim()
+    if name.is_empty() || !is_word_start(name.byte(0)) { return .None }
+    .Some(Blank { name, start: at, end: i + 2, inside })
+}
+
+/// The blanks of `sql`, in order.
+pub fn blanks(sql: str) -> Vec<Blank> {
+    let out: Vec<Blank> = []
+    let i: u64 = 0
+    while i < sql.len() {
+        let end = piece(sql, i)
+        let b = sql.byte(i)
+        let quote = if b == '"' || b == '\'' { b } else if end > i + 1 && (b == 'e' || b == 'E') && sql.byte(i + 1) == '\'' { 'e' } else { 0 }
+        if quote != 0 {
+            let at = i
+            while at < end {
+                if blank_at(sql, at, quote) is .Some(found) {
+                    at = found.end
+                    out.push(found.clone())
+                } else {
+                    at += 1
+                }
+            }
+        } else if blank_at(sql, i, 0) is .Some(found) {
+            end = found.end
+            out.push(found.clone())
+        }
+        i = end
+    }
+    out
+}
+
+/// `sql` with its blanks replaced by `values`. A value always ends up as a text or a part of one,
+/// so it cannot change what the query does.
+pub fn fill_blanks(sql: str, values: Map<str, str>) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    for b in blanks(sql) {
+        let value = values.lookup(b.name) ?? ""
+        out.push(sql[from..b.start])
+        out.push(if b.inside == 0 { literal(value) } else if b.inside == '"' { value.replace("\"", "\"\"") }
+            else if b.inside == 'e' { value.replace("\\", "\\\\").replace("'", "''") } else { value.replace("'", "''") })
+        from = b.end
+    }
+    out.push(sql[from..])
+    out
+}
+
+/// How many characters `text` has, which is how PostgreSQL counts positions.
+pub fn characters(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}

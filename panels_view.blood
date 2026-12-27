@@ -1,0 +1,295 @@
+/// How the tabs and panels are drawn.
+namespace blood_pg
+
+/// All keys, for F1. A line without a second part is a heading.
+pub const HELP: [(str, str); 53] = [
+    ("Anywhere", ""),
+    ("F1", "this list"),
+    ("F2", "search the queries you ran before"),
+    ("F3", "queries you kept under a name"),
+    ("F7", "what the server is doing: queries, locks and table sizes"),
+    ("F8", "a map of the tables and their foreign keys"),
+    ("F9", "the list of connections, to switch to another database"),
+    ("Tab, Shift-Tab", "next or previous pane"),
+    ("Ctrl-T, Ctrl-G, Ctrl-X", "new tab, next tab, close tab"),
+    ("Ctrl-C", "cancel the running query"),
+    ("Ctrl-Q", "quit"),
+    ("Editor", ""),
+    ("F5 or Ctrl-R", "run the statement at the cursor"),
+    ("F6", "run everything in the editor"),
+    ("F4", "show the plan of the statement and where its time goes"),
+    ("Tab", "accept a suggestion"),
+    ("Ctrl-Space", "ask for suggestions"),
+    ("Ctrl-S", "keep the query under a name; {{word}} is a blank to fill in"),
+    ("Ctrl-P, Ctrl-N", "older or newer query"),
+    ("Ctrl-Z, Ctrl-Y", "undo, redo"),
+    ("Tables", ""),
+    ("Enter", "show the rows, or fold a schema"),
+    ("d", "show the columns"),
+    ("i", "import a CSV file"),
+    ("/", "filter the list"),
+    ("r", "read the list again"),
+    ("Results", ""),
+    ("Arrows", "move; more rows are read as you reach the end"),
+    ("Enter", "the whole row"),
+    ("f", "follow the foreign key in this cell"),
+    ("b", "back to the result before"),
+    ("s", "sort by this column: up, down, not at all"),
+    ("/", "show only rows with some text; Esc shows all again"),
+    ("c", "copy the cell or the row"),
+    ("e", "change this cell"),
+    ("v", "look into a JSON value"),
+    ("p", "draw a chart"),
+    ("x", "export to CSV"),
+    ("In a chart", ""),
+    ("Left, Right", "another column of numbers"),
+    ("p", "bars or a line"),
+    ("In a JSON value", ""),
+    ("Left, Right, Enter", "fold, unfold, either"),
+    ("c", "copy the value"),
+    ("On the server screen", ""),
+    ("1, 2, 3 or Tab", "queries, locks, table sizes"),
+    ("c", "cancel the selected query"),
+    ("On the map", ""),
+    ("Arrows", "choose a table"),
+    ("Enter", "put it in the middle"),
+    ("b", "back to the one before"),
+    ("o", "show its rows"),
+    ("Esc or q", "close, here and in every other panel"),
+]
+
+priv fn hint(key: str, label: str) -> tui.kit.KeyHint { tui.kit.KeyHint { key: key.clone(), label: label.clone() } }
+
+priv fn panel_hints(a: App) -> Vec<tui.kit.KeyHint> {
+    match a.panel {
+        .Queries => [hint("type", "to search"), hint("enter", "use"), hint("^D", "remove"), hint("esc", "close")],
+        .Json => [hint("↑↓", "move"), hint("←→", "fold, unfold"), hint("c", "copy"), hint("esc", "close")],
+        .Chart => [hint("←→", "other column"), hint("p", if a.chart_line { "bars" } else { "line" }), hint("↑↓", "scroll"), hint("esc", "close")],
+        .Activity => if a.watch == 2 { [hint("1/2/3", "queries, locks, sizes"), hint("↑↓←→", "move"), hint("esc", "close")] } else { [hint("1/2/3", "queries, locks, sizes"), hint("↑↓←→", "move"), hint("c", "cancel this query"), hint("esc", "close")] },
+        .Map => [hint("↑↓←→", "choose"), hint("enter", "put in the middle"), hint("b", "back"), hint("o", "rows"), hint("esc", "close")],
+        .Change => {
+            let ready = match a.change { .Some(c) => !c.sql.is_empty(), .None => false }
+            if ready { [hint("y", "run it"), hint("n", "go on editing")] } else { [hint("enter", "look at the change"), hint("alt-enter", "new line"), hint("^N", "NULL"), hint("esc", "never mind")] }
+        },
+        _ => [hint("↑↓", "move"), hint("esc", "close")],
+    }
+}
+
+priv fn draw_tabs(a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), gap: 1, padding: .x(PAD), background: th.sunken, clip: true) { v =>
+        for i in 0..a.tabs.len() {
+            let on = i == a.tab
+            let text = one_line((if on { a.editor.text() } else { a.tabs[i].editor.text() }).trim())
+            let end = text.floor_char_boundary(std.num.min(text.len(), 24))
+            let name = if text.is_empty() { "empty" } else if end < text.len() { "${text[..end]}…" } else { text.clone() }
+            let runs = a.busy && a.job_tab == i
+            v.indexed(i) { v =>
+                v.row_keyed("tab", height: .fixed(1), padding: .x(1), background: if on { th.selected } else { th.sunken }) { v =>
+                    v.text_untrusted("${i + 1} $name${if runs { " …" } else { "" }}", height: .fixed(1), foreground: if on { th.accent.foreground } else { th.quiet.foreground }, bold: on)
+                }
+                v.on_click(.PickTab(i))
+            }
+        }
+    }
+}
+
+priv fn draw_panel(mut a: App, width: u16, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let room = if width > 4 { (width - 4).to_u64() } else { 1 }
+    let title = match a.panel {
+        .Help => "Keys",
+        .Queries => "Kept queries",
+        .Plan => "Plan",
+        .Json => if a.grid.columns.is_empty() { "JSON" } else { one_line(a.grid.columns[std.num.min(a.grid.column, a.grid.columns.len() - 1)].name) },
+        .Chart => if a.chart_column < a.grid.columns.len() { "${one_line(a.grid.columns[a.chart_column].name)} by ${one_line(a.grid.columns[label_column(a.grid.columns, a.chart_column)].name)}" } else { "Chart" },
+        .Activity => "Server",
+        .Map => "Map",
+        .Change | .None => "Change a cell",
+    }
+    let side = match a.panel {
+        .Queries => "${matching_queries(a).len()} of ${a.queries.len()}",
+        .Plan => if a.plan.ran { "ran in ${milliseconds(a.plan.total)} · planned in ${milliseconds(a.plan.planning)}" } else { "estimated, in PostgreSQL's cost units" },
+        .Chart => if a.grid.more || a.grid.cut || a.grid.total is .Some(_) { "the first ${a.grid.view.len()} rows" } else { "${a.grid.view.len()} rows" },
+        .Activity => if a.watched[a.watch].columns.is_empty() { "reading…" } else { "${a.watched[a.watch].view.len()} · every 2 s" },
+        _ => "",
+    }
+    v.col_keyed("panel", width: .Fill, height: .Fill, border: .Rounded, border_color: th.border_focus, padding: .x(PAD), clip: true) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text_untrusted(title, height: .fixed(1), foreground: th.title.foreground, bold: true)
+            if a.panel is .Queries { v.text_untrusted("/${a.query_filter}▏", height: .fixed(1), foreground: th.accent.foreground) }
+            if a.panel is .Activity {
+                for i in 0..3u64 { v.text(["1 queries", "2 locks", "3 table sizes"][i], height: .fixed(1), foreground: if i == a.watch { th.accent.foreground } else { th.quiet.foreground }, bold: i == a.watch) }
+            }
+            v.text("", width: .Fill, height: .fixed(1))
+            v.text(side, height: .fixed(1), foreground: th.quiet.foreground)
+        }
+        match a.panel {
+            .Help => draw_help(mut a, mut v),
+            .Queries => draw_queries(mut a, mut v),
+            .Plan => draw_plan(mut a, room, mut v),
+            .Json => draw_json(mut a, mut v),
+            .Chart => {
+                let rows = a.panel_rows
+                if a.chart_column < a.grid.columns.len() {
+                    let all = points(a.grid, a.chart_column)
+                    draw_paint(if a.chart_line { draw_line(all, room, rows) } else { draw_bars(all, a.panel_table.selected, room, rows) }, mut v)
+                }
+            },
+            .Activity => {
+                let rows = if a.panel_rows > 1 { a.panel_rows - 1 } else { 1 }
+                let which = a.watch
+                if !a.watch_problem.is_empty() {
+                    for line in a.watch_problem.lines() { v.text_untrusted(line, width: .Fill, height: .fixed(1), foreground: th.danger.foreground) }
+                } else if !a.watched[which].columns.is_empty() {
+                    a.watched[which].table.clamp(a.watched[which].view.len(), rows)
+                    draw_grid(mut a.watched[which], rows, true, true, room, mut v)
+                    if a.watched[which].view.is_empty() { v.text("Nothing at the moment.", height: .fixed(1), foreground: th.quiet.foreground) }
+                }
+            },
+            .Map => draw_paint(draw_map(a.catalog, a.map_table, a.map_side, a.panel_table.selected, room, a.panel_rows), mut v),
+            .Change => draw_change(mut a, room, mut v),
+            .None => {},
+        }
+    }
+}
+
+priv fn milliseconds(ms: f64) -> str { if ms >= 1000.0 { "${std.text.fmt_f64_fixed(ms / 1000.0, 2)} s" } else { "${std.text.fmt_f64_fixed(ms, if ms < 10.0 { 2 } else { 0 })} ms" } }
+
+priv fn draw_help(mut a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    a.panel_table.clamp(HELP.len(), a.panel_rows)
+    let (first, end) = a.panel_table.visible_bounds(HELP.len(), a.panel_rows)
+    for i in first..end {
+        let (key, what) = HELP[i]
+        v.indexed(i) { v =>
+            v.row_keyed("h", width: .Fill, height: .fixed(1), gap: 2, background: if i == a.panel_table.selected { th.selected } else { tui.Color {} }) { v =>
+                if what.is_empty() { v.text(key, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true) } else {
+                    v.text("  $key", width: .fixed(26), height: .fixed(1), foreground: th.accent.foreground)
+                    v.text(what, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                }
+            }
+            v.on_click(.PickPanel(i))
+        }
+    }
+}
+
+priv fn draw_queries(mut a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let found = matching_queries(a)
+    a.panel_table.clamp(found.len(), a.panel_rows)
+    if !a.queries_problem.is_empty() {
+        v.text_untrusted("Not saved: ${a.queries_problem}", width: .Fill, height: .fixed(1), foreground: th.danger.foreground)
+    } else if found.is_empty() {
+        v.text(if a.queries.is_empty() { "Press Ctrl-S in the editor to keep a query here." } else { "No match" }, height: .fixed(1), foreground: th.quiet.foreground)
+    }
+    let (first, end) = a.panel_table.visible_bounds(found.len(), a.panel_rows)
+    for i in first..end {
+        let on = i == a.panel_table.selected
+        let q = a.queries[found[i]]
+        v.indexed(i) { v =>
+            v.row_keyed("q", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text_untrusted(q.name, width: .fixed(24), height: .fixed(1), foreground: th.accent.foreground, bold: on)
+                v.text_untrusted(one_line(q.sql), width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+            }
+            v.on_click(.PickPanel(i))
+        }
+    }
+}
+
+/// A count without needless digits.
+priv fn count(x: f64) -> str { if x >= 1_000_000.0 { "${std.text.fmt_f64_fixed(x / 1_000_000.0, 1)}M" } else { std.text.fmt_f64_fixed(x, 0) } }
+
+priv fn draw_plan(mut a: App, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    // The last lines tell more about the selected step.
+    let below = if a.panel_rows > 10 { 5u64 } else { 0 }
+    let rows = std.num.max(a.panel_rows - below, 2) - 1
+    let n = a.plan.steps.len()
+    a.panel_table.clamp(n, rows)
+    let wide = room >= 70
+    v.row(width: .Fill, height: .fixed(1), gap: 2, background: th.raised) { v =>
+        v.text("step", width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+        if wide { v.text("share", width: .fixed(10), height: .fixed(1), foreground: th.title.foreground, bold: true) }
+        v.text(if a.plan.ran { "own time" } else { "own cost" }, width: .fixed(10), height: .fixed(1), align: .End, foreground: th.title.foreground, bold: true)
+        if wide { v.text(if a.plan.ran { "rows (expected)" } else { "rows expected" }, width: .fixed(20), height: .fixed(1), align: .End, foreground: th.title.foreground, bold: true) }
+    }
+    let (first, end) = a.panel_table.visible_bounds(n, rows)
+    for i in first..end {
+        let s = a.plan.steps[i]
+        let on = i == a.panel_table.selected
+        let heat = if s.share >= 0.3 { th.danger.foreground } else if s.share >= 0.1 { th.warn.foreground } else { th.quiet.foreground }
+        let indent = ""
+        for _d in 0..std.num.min(s.depth, 20) { indent.push("  ") }
+        let bar = ""
+        let blocks = (s.share * 10.0 + 0.5).to_u64()
+        for _b in 0..std.num.min(blocks, 10) { bar.push("█") }
+        v.indexed(i) { v =>
+            v.row_keyed("s", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text_untrusted("$indent${if s.depth > 0 { "└ " } else { "" }}${s.name}", width: .Fill, height: .fixed(1), foreground: if s.share >= 0.1 { heat } else { th.text.foreground }, bold: on || s.share >= 0.3)
+                if wide { v.text(bar, width: .fixed(10), height: .fixed(1), foreground: heat) }
+                v.text(if a.plan.ran { milliseconds(s.own) } else { std.text.fmt_f64_fixed(s.own, 1) }, width: .fixed(10), height: .fixed(1), align: .End, foreground: heat)
+                if wide {
+                    let odd = a.plan.ran && s.surprising()
+                    v.text(if a.plan.ran { "${count(s.rows * (if s.loops > 1.0 { s.loops } else { 1.0 }))} (${count(s.planned * (if s.loops > 1.0 { s.loops } else { 1.0 }))})" } else { count(s.planned) }, width: .fixed(20), height: .fixed(1), align: .End, foreground: if odd { th.warn.foreground } else { th.text.foreground })
+                }
+            }
+            v.on_click(.PickPanel(i))
+        }
+    }
+    if below > 0 && a.panel_table.selected < n {
+        v.text("", width: .Fill, height: .Fill)
+        let s = a.plan.steps[a.panel_table.selected]
+        let notes = s.details.clone()
+        if a.plan.ran && s.surprising() { notes.push("The planner expected a very different number of rows; ANALYZE on the table may help") }
+        if notes.is_empty() { notes.push("Nothing more to tell about this step") }
+        let lines = wrap(std.text.join(notes, " · "), room)
+        for i in 0..std.num.min(lines.len(), below - 1) { v.text_untrusted(lines[i], width: .Fill, height: .fixed(1), foreground: th.quiet.foreground) }
+    }
+}
+
+priv fn draw_json(mut a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let shown = json_shown(a)
+    a.panel_table.clamp(shown.len(), a.panel_rows)
+    let (first, end) = a.panel_table.visible_bounds(shown.len(), a.panel_rows)
+    for i in first..end {
+        let l = a.json[shown[i]]
+        let on = i == a.panel_table.selected
+        let indent = ""
+        for _d in 0..std.num.min(l.depth, 30) { indent.push("  ") }
+        let mark = if l.count == 0 { "  " } else if a.json_folded.contains(shown[i]) { "▸ " } else { "▾ " }
+        let value = match l.kind {
+            .Object => if l.count == 0 { "{}" } else { "${l.count} ${if l.count == 1 { "field" } else { "fields" }}" },
+            .Array => if l.count == 0 { "[]" } else { "${l.count} ${if l.count == 1 { "item" } else { "items" }}" },
+            _ => one_line(l.text),
+        }
+        let pen = match l.kind { .Str => th.ok, .Number => th.warn, .Bool => th.link, .Null => th.faint, .Object | .Array => th.quiet }
+        v.indexed(i) { v =>
+            v.row_keyed("j", width: .Fill, height: .fixed(1), background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text("$indent$mark", height: .fixed(1), foreground: th.quiet.foreground)
+                if l.depth > 0 { v.text_untrusted("${one_line(l.key)}: ", height: .fixed(1), foreground: th.accent.foreground, bold: on) }
+                v.text_untrusted(value, width: .Fill, height: .fixed(1), foreground: pen.foreground)
+            }
+            v.on_click(.PickPanel(i))
+        }
+    }
+}
+
+priv fn draw_change(mut a: App, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let .Some(c) = a.change.clone() else { return }
+    if !c.sql.is_empty() {
+        v.text("This will run:", height: .fixed(1), foreground: th.warn.foreground, bold: true)
+        let lines = wrap(c.sql, room)
+        let fit = std.num.max(a.panel_rows, 2) - 1
+        for i in 0..std.num.min(lines.len(), fit) { v.text_untrusted(if i + 1 == fit && lines.len() > fit { "… and ${lines.len() - i} more lines" } else { lines[i].clone() }, width: .Fill, height: .fixed(1), foreground: th.text.foreground) }
+        return
+    }
+    let name = if c.column < a.grid.columns.len() { one_line(a.grid.columns[c.column].name) } else { "" }
+    v.text_untrusted(if c.null { "$name is NULL. Type to give it a value." } else { "New value of $name:" }, width: .Fill, height: .fixed(1), foreground: if c.null { th.warn.foreground } else { th.quiet.foreground })
+    let height = std.num.max(a.panel_rows, 4) - 1
+    let inner = if room > 4 { room - 4 } else { 1 }
+    a.change_text.sync_scroll_with(inner.to_u16(), if height > 2 { (height - 2).to_u16() } else { 1 }, v.width_method)
+    tui.text_input_themed(mut v, "change", mut a.change_text, if c.null { "NULL" } else { "an empty text" }, tui.TextInputOptions { width: .Fill, height: .fixed(height.to_u16()), border: .Rounded, padding: .x(PAD), disabled: a.panel is .None })
+}

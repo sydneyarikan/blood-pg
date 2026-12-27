@@ -1,7 +1,7 @@
 /// `blood-pg [URL]`: a PostgreSQL client for the terminal.
 namespace blood_pg
 
-priv const USAGE: str = "usage: blood-pg [NAME | postgres://USER@HOST:PORT/DATABASE]\n\nWithout arguments it lists your saved connections; NAME opens one of them directly.\nIf PGHOST, PGUSER or PGDATABASE is set, it connects there instead, also using PGPORT and PGSSLMODE.\nPGPASSWORD is used whenever a URL has no password.\n"
+priv const USAGE: str = "usage: blood-pg [NAME | postgres://USER@HOST:PORT/DATABASE]\n\nWithout arguments it lists your saved connections and the PostgreSQL databases in Docker;\nNAME opens one of them directly. F9 goes back to the list.\nIf PGHOST, PGUSER or PGDATABASE is set, it connects there instead, also using PGPORT and PGSSLMODE.\nPGPASSWORD is used whenever a URL has no password.\n"
 
 /// Where to connect: `url` when there is one, else the usual `PG*` variables.
 pub fn read_config(url: str) -> pg.Config needs { std.sys.Env } fails { pg.Error } {
@@ -32,10 +32,18 @@ priv fn absolute(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Hands over what the last event asked for.
-priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std.sync.Atomic<bool>, cancels: std.sync.Channel<u32>) needs { std.sys.Fs, std.sys.Env } {
+priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std.sync.Atomic<bool>, cancels: std.sync.Channel<u32>, asides: std.sync.Channel<Aside>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     for sql in std.mem.take(mut a.unsaved) {
         if history_path() is .Some(path) { a.history_problem = store_history(path, address, sql) ?? "" }
     }
+    if std.mem.replace(mut a.query_change, .None) is .Some((name, sql)) {
+        if queries_path() is .Some(path) { a.queries_problem = store_query(path, address, name, sql) ?? "" }
+        if !a.queries_problem.is_empty() { say(mut a, "Not saved: ${a.queries_problem}", true) }
+    }
+    if std.mem.replace(mut a.copied, .None) is .Some((what, text)) {
+        say(mut a, if copy_out(text) { "Copied the $what" } else { "Sent the $what to the terminal's clipboard. If pasting gives nothing, install wl-clipboard or xclip." }, false)
+    }
+    for ask in move std.mem.take(mut a.asides) { let _ = asides.send(move ask) }
     for job in move std.mem.take(mut a.jobs) {
         stop.store(false, .Release)
         match move job {
@@ -43,6 +51,7 @@ priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std
             .Export { path, replace, columns, rows } => {
                 let _ = jobs.send(.Export { path: absolute(path), replace, columns: move columns, rows: move rows })
             },
+            .Peek { path, schema, name } => { let _ = jobs.send(.Peek { path: absolute(path), schema, name }) },
             other => { let _ = jobs.send(move other) },
         }
     }
@@ -53,10 +62,11 @@ priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std
     }
 }
 
-/// How a session ended: the exit status, or why it never connected.
-priv enum Ended { Status(u8), Unreachable(str) }
+/// How a session ended: the exit status, why it never connected, or that the user wants another.
+priv enum Ended { Status(u8), Unreachable(str), Switch }
 
-priv fn show_screen(config: pg.Config, name: str, read_only: bool) -> Ended
+/// Works with one database until the user leaves it. `kept` holds the screens left earlier.
+priv fn show_screen(config: pg.Config, name: str, read_only: bool, mut kept: Vec<App>) -> Ended
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     // The tick keeps the time of a running query moving.
@@ -71,34 +81,57 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool) -> Ended
     defer std.sync.Channel.release(jobs)
     let cancels = std.sync.Channel.new<u32>(0)
     defer std.sync.Channel.release(cancels)
+    let asides = std.sync.Channel.new<Aside>(0)
+    defer std.sync.Channel.release(asides)
     let waker = wake.waker()
     let address = "${config.user}@${config.host}:${config.port}/${config.database}"
-    let app = App { place: if name.is_empty() { address.clone() } else { "$name · $address" }, read_only }
+    let app = App { place: "", address: address.clone() }
+    for i in 0..kept.len() {
+        if kept[i].address == address {
+            app = try { kept.remove(i)? } catch { _ => App { place: "", address: address.clone() } }
+            come_back(mut app)
+            break
+        }
+    }
+    app.place = if name.is_empty() { address.clone() } else { "$name · $address" }
+    app.read_only = read_only
     if history_path() is .Some(path) {
         match load_history(path, address) {
             .Ok(list) => app.history = list.clone(),
             .Err(why) => app.history_problem = why.clone(),
         }
     }
+    if queries_path() is .Some(path) {
+        match load_queries(path, address) {
+            .Ok(list) => app.queries = list.clone(),
+            .Err(why) => app.queries_problem = why.clone(),
+        }
+    }
     let stop = std.sync.Atomic.new<bool>(false)
     let status = scope {
         let worker = fork { serve(config, jobs, stop, news, waker) }
         let canceller = fork { serve_cancels(config, cancels, news, waker) }
+        let watcher = fork { serve_asides(config, asides, news, waker) }
         let status = tui.run(
             mut rt, mut app, run, wake, news,
-            { mut a, mut v => draw(mut a, mut v) },
+            { mut a, mut v =>
+                draw(mut a, mut v)
+                keep_looking(mut a)
+                for ask in move std.mem.take(mut a.asides) { let _ = asides.send(move ask) }
+            },
             { mut a, move msg =>
                 let action = update(mut a, move msg)
-                pass_on(mut a, address, jobs, stop, cancels)
+                pass_on(mut a, address, jobs, stop, cancels, asides)
                 action
             },
             { mut a, ev, raw =>
                 let action = on_event(mut a, ev, raw)
-                pass_on(mut a, address, jobs, stop, cancels)
+                pass_on(mut a, address, jobs, stop, cancels, asides)
                 action
             },
         )
         std.sync.Channel.close(cancels)
+        std.sync.Channel.close(asides)
         std.sync.Channel.close(jobs)
         if app.busy && app.fatal is .None {
             // Hanging up would leave the query running on the server, so stop it there first.
@@ -109,41 +142,72 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool) -> Ended
             std.tasks.Task.join_ok(move worker)
         }
         std.tasks.Task.cancel(move canceller)
+        std.tasks.Task.cancel(move watcher)
         status
     }
     if app.fatal is .Some(why) {
         return .Unreachable("cannot connect to ${terminal.sanitize_visible(app.place)}: ${terminal.sanitize_visible(why)}")
     }
+    if app.leave {
+        kept.push(move app)
+        return .Switch
+    }
     .Status(if status == 0 { 0 } else { 1 })
 }
 
-/// Shows the saved connections until one is chosen, saving changes as they are made.
-priv fn show_picker(mut p: Picker, path: str) -> i32
-    needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+/// Shows the connections until one is chosen, saving changes as they are made. Docker is
+/// searched in the background meanwhile.
+priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
+    needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     let run = tui.RunConfig { title: "blood-pg" }
     let rt = tui.Runtime.new<PickMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), run)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
-    let news = std.sync.Channel.new<PickMsg>(1)
+    let news = std.sync.Channel.new<PickMsg>(0)
     defer std.sync.Channel.release(news)
+    let errands = std.sync.Channel.new<Errand>(0)
+    defer std.sync.Channel.release(errands)
+    let waker = wake.waker()
+    let stop = std.sync.Atomic.new<bool>(false)
     p.chosen = .None
-    tui.run(
-        mut rt, mut p, run, wake, news,
-        { mut p, mut v => draw_picker(mut p, mut v) },
-        { mut p, move msg => picker_update(mut p, move msg) },
-        { mut p, ev, raw =>
-            let action = picker_event(mut p, ev, raw)
-            if p.changed {
-                p.changed = false
-                if store_saved(path, p.list) is .Some(why) {
-                    p.note = why.clone()
-                    p.failed = true
+    p.start = .None
+    p.starting = false
+    p.searching = false
+    if docker is .Some(_) {
+        p.searching = true
+        let _ = errands.send(.Search)
+    }
+    scope {
+        let helper = fork { if docker is .Some(d) { serve_errands(d, errands, stop, news, waker) } }
+        let status = tui.run(
+            mut rt, mut p, run, wake, news,
+            { mut p, mut v => draw_picker(mut p, mut v) },
+            { mut p, move msg => picker_update(mut p, move msg) },
+            { mut p, ev, raw =>
+                let action = picker_event(mut p, ev, raw)
+                if p.changed {
+                    p.changed = false
+                    if store_saved(path, p.list) is .Some(why) {
+                        p.note = why.clone()
+                        p.failed = true
+                    }
                 }
-            }
-            action
-        },
-    )
+                if std.mem.replace(mut p.errand, .None) is .Some(errand) {
+                    if docker is .Some(_) { let _ = errands.send(errand.clone()) } else {
+                        p.searching = false
+                        p.note = "Docker is not installed, so there is nothing to search."
+                        p.failed = true
+                    }
+                }
+                action
+            },
+        )
+        stop.store(true, .Release)
+        std.sync.Channel.close(errands)
+        std.tasks.Task.cancel(move helper)
+        status
+    }
 }
 
 priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
@@ -151,45 +215,108 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-/// Opens the connection called `name`, or lets the user pick when it is empty.
-priv fn open_saved(name: str) -> u8
+/// A connection to open: how, what to call it, and whether to keep it from changing anything.
+priv struct Goal { config: pg.Config, name: str, read_only: bool }
+
+priv fn goal_of(s: Saved) -> Result<Goal, str> needs { std.sys.Env, std.sys.Fs } {
+    match saved_config(s) { .Ok(config) => .Ok(Goal { config: config.clone(), name: s.name.clone(), read_only: s.read_only }), .Err(why) => .Err(why.clone()) }
+}
+
+/// Finds the connection called `name`, among the saved ones and then the running containers.
+priv fn goal_named(name: str, list: Vec<Saved>, docker: Option<Docker>) -> Result<Goal, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for s in list { if s.name == name { return goal_of(s) } }
+    if docker is .Some(d) {
+        if list_containers(d, std.sync.Atomic.new<bool>(false)) is .Ok(found) {
+            for f in found {
+                if f.name != name { continue }
+                if !(f.state is .Running) { return .Err("$name is not running; run blood-pg to start it from the list") }
+                return if f.problem.is_empty() { goal_of(as_saved(f, false)) } else { .Err("$name: ${f.problem}") }
+            }
+        }
+    }
+    .Err("there is no connection called $name; run blood-pg to see them")
+}
+
+/// Opens `first`, or lets the user choose, and goes from one database to the next until they quit.
+priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Docker>) -> u8
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
-    let .Some(path) = saved_path() else { return complain("HOME is not set, so there are no saved connections") }
+    let p = Picker { list: list.clone() }
+    let kept: Vec<App> = []
+    let next: Option<Goal> = first.clone()
+    // Where the user is, to go back to from the list.
+    let current: Option<Goal> = .None
+    while true {
+        let .Some(goal) = next.clone() else {
+            let status = show_picker(mut p, path, docker)
+            if p.quit { return 0 }
+            let .Some(row) = p.chosen else {
+                if current is .None { return if status == 0 { 0 } else { 1 } }
+                next = current.clone()
+                continue
+            }
+            let .Some(s) = p.target(row) else { continue }
+            match goal_of(s) {
+                .Ok(goal) => next = .Some(goal.clone()),
+                .Err(why) => {
+                    p.note = why.replace("\n", " ")
+                    p.failed = true
+                },
+            }
+            continue
+        }
+        next = .None
+        match show_screen(goal.config, goal.name, goal.read_only, mut kept) {
+            .Status(code) => return code,
+            .Switch => {
+                current = .Some(goal.clone())
+                p.back = goal.name.clone()
+                p.note = ""
+            },
+            .Unreachable(why) => {
+                // A connection named on the command line that fails ends the program. From the
+                // list, it leads back there, where it can be corrected.
+                if first is .Some(_) && current is .None && p.chosen is .None { return complain(why) }
+                p.note = why.replace("\n", " ")
+                p.failed = true
+                if p.back == goal.name {
+                    current = .None
+                    p.back = ""
+                }
+            },
+        }
+    }
+    0
+}
+
+/// Starts from a saved or found name, a URL, the environment, or the list.
+priv fn begin(target: str, from_env: bool) -> u8
+    needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    let direct = target.contains("://") || (target.is_empty() && from_env)
+    let path = saved_path() ?? ""
+    if path.is_empty() && !direct { return complain("HOME is not set, so there are no saved connections") }
+    let docker = find_docker()
     let list: Vec<Saved> = match load_saved(path) {
         .Ok(list) => list.clone(),
         .Err(why) => return complain(why),
     }
-    if !name.is_empty() {
-        for s in list {
-            if s.name != name { continue }
-            return match saved_config(s) {
-                .Err(why) => complain(why),
-                .Ok(config) => match show_screen(config, s.name, s.read_only) {
-                    .Status(code) => code,
-                    .Unreachable(why) => complain(why),
-                },
+    let first: Option<Goal> = .None
+    if direct {
+        let config = read_config(target) catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-pg: ${explain(e, "", std.u64.MAX)}")
+                return 2
             }
         }
-        return complain("there is no saved connection called ${terminal.sanitize_visible(name)}; run blood-pg to see them")
-    }
-    let p = Picker { list }
-    while true {
-        let status = show_picker(mut p, path)
-        let .Some(row) = p.chosen else { return if status == 0 { 0 } else { 1 } }
-        let s = p.list[row].clone()
-        // A connection that fails leads back to the list, where it can be corrected.
-        let problem = match saved_config(s) {
-            .Err(why) => why.clone(),
-            .Ok(config) => match show_screen(config, s.name, s.read_only) {
-                .Status(code) => return code,
-                .Unreachable(why) => why.clone(),
-            },
+        first = .Some(Goal { config, name: "", read_only: false })
+    } else if !target.is_empty() {
+        match goal_named(target, list, docker) {
+            .Ok(goal) => first = .Some(goal.clone()),
+            .Err(why) => return complain(terminal.sanitize_visible(why)),
         }
-        p.note = problem.replace("\n", " ")
-        p.failed = true
     }
-    0
+    work(first, list, path, docker)
 }
 
 pub fn main() -> u8 {
@@ -206,17 +333,6 @@ pub fn main() -> u8 {
         }
         let target = if args.len() == 1 { args[0].clone() } else { "" }
         let from_env = std.sys.Env.var("PGHOST").is_some() || std.sys.Env.var("PGUSER").is_some() || std.sys.Env.var("PGDATABASE").is_some()
-        if !target.contains("://") && !(target.is_empty() && from_env) { return open_saved(target) }
-        try {
-            match show_screen(read_config(target)?, "", false) {
-                .Status(code) => code,
-                .Unreachable(why) => complain(why),
-            }
-        } catch {
-            e => {
-                std.sys.Stdio.eprintln("blood-pg: ${explain(e, "", std.u64.MAX)}")
-                2
-            }
-        }
+        begin(target, from_env)
     }
 }

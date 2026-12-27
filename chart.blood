@@ -1,0 +1,144 @@
+/// Draws a result as bars or as a line.
+namespace blood_pg
+
+/// A number on a chart, with what it is called. `None` is an empty value.
+pub struct Point { pub label: str, pub value: Option<f64>, pub text: str }
+
+/// The column that names the points: the first that is not a number, else the first other one.
+pub fn label_column(columns: Vec<Column>, value: u64) -> u64 {
+    for i in 0..columns.len() { if !columns[i].numeric && i != value { return i } }
+    if value == 0 && columns.len() > 1 { 1 } else { 0 }
+}
+
+/// The numeric column to draw: `from` or the next one, wrapping around.
+pub fn value_column(columns: Vec<Column>, from: u64, step: u64) -> Option<u64> {
+    let n = columns.len()
+    for i in 0..n {
+        let at = (from + i * step) % n
+        if columns[at].numeric { return .Some(at) }
+    }
+    .None
+}
+
+pub fn points(g: Grid, value: u64) -> Vec<Point> {
+    let label = label_column(g.columns, value)
+    let out: Vec<Point> = []
+    for r in g.view {
+        let text = g.rows[r][value].clone() ?? "NULL"
+        let number: Option<f64> = try std.num.parse_f64(text)
+        // Infinity and NaN have no place on a scale.
+        if number is .Some(x) { if x - x != 0.0 { number = .None } }
+        out.push(Point { label: g.rows[r][label].clone() ?? "NULL", value: number, text })
+    }
+    out
+}
+
+/// The smallest and largest value.
+priv fn range_of(all: Vec<Point>) -> Option<(f64, f64)> {
+    let out: Option<(f64, f64)> = .None
+    for p in all {
+        if p.value is .Some(x) { out = match out { .None => .Some((x, x)), .Some((low, high)) => .Some((if x < low { x } else { low }, if x > high { x } else { high })) } }
+    }
+    out
+}
+
+priv const EIGHTHS: [u32; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
+
+/// Bars from point `first` on, one per row. Values below zero are drawn in another colour.
+pub fn draw_bars(all: Vec<Point>, first: u64, cols: u64, rows: u64) -> Paint {
+    let p = Paint.new(cols, rows)
+    let .Some((low, high)) = range_of(all) else {
+        let _ = p.write(0, 0, "There are no numbers in this column.", cols, .Quiet)
+        return p
+    }
+    let most = if high > 0.0 - low { high } else { 0.0 - low }
+    let name: u64 = 1
+    let number: u64 = 1
+    for i in first..std.num.min(first + rows, all.len()) {
+        name = std.num.max(name, ui.tokens.str_width_with(one_line(all[i].label), .Unicode))
+        number = std.num.max(number, all[i].text.len())
+    }
+    name = std.num.min(name, cols / 3)
+    number = std.num.min(number, cols / 4)
+    let room = if cols > name + number + 3 { cols - name - number - 3 } else { 0 }
+    for y in 0..rows {
+        let i = first + y
+        if i >= all.len() { break }
+        let _ = p.write(0, y, all[i].label, name, .Plain)
+        let x = name + 1
+        if all[i].value is .Some(value) {
+            let size = if value < 0.0 { 0.0 - value } else { value }
+            let eighths = if most > 0.0 { (size / most * (room * 8).to_f64()).to_u64() } else { 0 }
+            // Something small is still something.
+            if eighths == 0 && size > 0.0 { eighths = 1 }
+            let tone: Tone = if value < 0.0 { .Bad } else { .Accent }
+            for c in 0..eighths / 8 { p.put(x + c, y, '█', tone) }
+            if eighths % 8 > 0 { p.put(x + eighths / 8, y, EIGHTHS[eighths % 8], tone) }
+        }
+        let width = std.num.min(ui.tokens.str_width_with(all[i].text, .Unicode), number)
+        if cols > width { let _ = p.write(cols - width, y, all[i].text, number, if all[i].value is .None { .Quiet } else { .Plain }) }
+    }
+    p
+}
+
+/// The bit of each dot in a braille character, row by row.
+priv const DOTS: [u8; 8] = [1, 8, 2, 16, 4, 32, 64, 128]
+
+/// A line through all points, from left to right, drawn with dots two to a cell across and four down.
+pub fn draw_line(all: Vec<Point>, cols: u64, rows: u64) -> Paint {
+    let p = Paint.new(cols, rows)
+    let .Some((low, high)) = range_of(all) else {
+        let _ = p.write(0, 0, "There are no numbers in this column.", cols, .Quiet)
+        return p
+    }
+    let top = short_number(high)
+    let bottom = short_number(low)
+    let side = std.num.max(top.len(), bottom.len()) + 1
+    if cols < side + 4 || rows < 3 { return p }
+    let wide = (cols - side) * 2
+    let tall = (rows - 1) * 4
+    let _ = p.write(0, 0, top, side, .Quiet)
+    if rows > 3 { let _ = p.write(0, rows - 2, bottom, side, .Quiet) }
+    let dots: Vec<u8> = []
+    for _i in 0..(cols - side) * (rows - 1) { dots.push(0) }
+    let before: Option<(u64, u64)> = .None
+    let span = if high > low { high - low } else { 1.0 }
+    for i in 0..all.len() {
+        let .Some(value) = all[i].value else {
+            before = .None
+            continue
+        }
+        let x = if all.len() > 1 { i * (wide - 1) / (all.len() - 1) } else { 0 }
+        let y = if high > low { ((high - value) / span * (tall - 1).to_f64() + 0.5).to_u64() } else { tall / 2 }
+        let (from_x, from_y) = before ?? (x, y)
+        // Step along whichever way is longer, so the line has no gaps.
+        let down = if y > from_y { y - from_y } else { from_y - y }
+        let steps = std.num.max(std.num.max(x - from_x, down), 1)
+        for s in 0..steps + 1 {
+            let px = from_x + (x - from_x) * s / steps
+            let py = if y >= from_y { from_y + down * s / steps } else { from_y - down * s / steps }
+            let bit = DOTS[py % 4 * 2 + px % 2]
+            let at = py / 4 * (cols - side) + px / 2
+            dots[at] = dots[at] | bit
+        }
+        before = .Some((x, y))
+    }
+    for y in 0..rows - 1 {
+        for x in 0..cols - side {
+            let bits = dots[y * (cols - side) + x]
+            if bits != 0 { p.put(side + x, y, 0x2800 + bits.to_u32(), .Accent) }
+        }
+    }
+    let half = (cols - side) / 2
+    let _ = p.write(side, rows - 1, all[0].label, if half > 1 { half - 1 } else { 0 }, .Quiet)
+    let last = one_line(all[all.len() - 1].label)
+    let width = std.num.min(ui.tokens.str_width_with(last, .Unicode), half)
+    let _ = p.write(cols - width, rows - 1, last, half, .Quiet)
+    p
+}
+
+/// A number with at most two digits after the point.
+priv fn short_number(x: f64) -> str {
+    let text = std.text.fmt_f64_fixed(x, 2)
+    if text.ends_with(".00") { text[..text.len() - 3].clone() } else { text }
+}

@@ -1,0 +1,93 @@
+/// Reads the plan that `EXPLAIN (FORMAT JSON)` prints, and finds out where the time went.
+namespace blood_pg
+
+pub struct Step {
+    pub depth: u64
+    pub name: str
+    /// Milliseconds spent in this step itself, or its cost when the query did not run.
+    pub own: f64
+    /// The part of the whole, from 0 to 1.
+    pub share: f64 = 0.0
+    pub rows: f64
+    pub planned: f64
+    pub loops: f64
+    /// Conditions, sort keys and the like.
+    pub details: Vec<str> = []
+}
+
+pub struct Plan {
+    pub steps: Vec<Step> = []
+    /// Whether the query really ran, so that `own` is time.
+    pub ran: bool = false
+    pub total: f64 = 0.0
+    pub planning: f64 = 0.0
+}
+
+priv fn number(j: Vec<JsonLine>, at: u64, key: str) -> f64 { std.num.parse_f64(json_text(j, at, [key.clone()])) ?? 0.0 }
+
+priv const DETAILS: [str; 18] = [
+    "Index Cond", "Recheck Cond", "Hash Cond", "Merge Cond", "Join Filter", "Filter", "Rows Removed by Filter", "Rows Removed by Join Filter", "Rows Removed by Index Recheck",
+    "Sort Key", "Group Key", "Sort Method", "Sort Space Used", "Sort Space Type", "Heap Fetches", "Workers Launched", "Shared Hit Blocks", "Shared Read Blocks",
+]
+
+/// Adds the node at `at` and those below it, and returns its whole time or cost. `workers` is how
+/// many processes share the work here, because PostgreSQL counts the time of each.
+priv fn add_step(j: Vec<JsonLine>, at: u64, depth: u64, workers: f64, ran: bool, mut out: Vec<Step>) -> f64 {
+    let kind = json_text(j, at, ["Node Type"])
+    let join = json_text(j, at, ["Join Type"])
+    // `Hash Join` with the type `Left` is a `Hash Left Join`.
+    if !join.is_empty() && join != "Inner" { kind = if kind.ends_with(" Join") { "${kind[..kind.len() - 5]} $join Join" } else { "$kind $join Join" } }
+    let index = json_text(j, at, ["Index Name"])
+    if !index.is_empty() { kind = "$kind using $index" }
+    let table = json_text(j, at, ["Relation Name"])
+    if table.is_empty() { table = json_text(j, at, ["CTE Name"]) }
+    if table.is_empty() { table = json_text(j, at, ["Function Name"]) }
+    if !table.is_empty() { kind = "$kind on $table" }
+    let alias = json_text(j, at, ["Alias"])
+    if !alias.is_empty() && alias != table { kind = "$kind $alias" }
+    let part = json_text(j, at, ["Subplan Name"])
+    if !part.is_empty() { kind = "$part: $kind" }
+    let loops = number(j, at, "Actual Loops")
+    let whole = if ran { number(j, at, "Actual Total Time") * loops / workers } else { number(j, at, "Total Cost") }
+    let me = out.len()
+    let details: Vec<str> = []
+    for key in DETAILS {
+        let .Some(d) = json_child(j, at, key) else { continue }
+        let text = j[d].text.clone()
+        if j[d].kind is .Array {
+            let parts: Vec<str> = []
+            for i in json_children(j, d) { parts.push(j[i].text.clone()) }
+            text = std.text.join(parts, ", ")
+        }
+        if text != "0" { details.push("$key: $text") }
+    }
+    if ran && loops == 0.0 { details.push("Never executed") }
+    out.push(Step { depth, name: kind, own: whole, rows: number(j, at, "Actual Rows"), planned: number(j, at, "Plan Rows"), loops, details })
+    let below = 0.0
+    if json_child(j, at, "Plans") is .Some(plans) {
+        let launched = number(j, at, "Workers Launched")
+        for child in json_children(j, plans) { below = below + add_step(j, child, depth + 1, workers * (launched + 1.0), ran, mut out) }
+    }
+    out[me].own = if whole > below { whole - below } else { 0.0 }
+    whole
+}
+
+/// Reads a plan, or `None` when `text` is not one.
+pub fn read_plan(text: str) -> Option<Plan> {
+    let .Some(j) = read_json(text) else { return .None }
+    let .Some(root) = json_find(j, 0, ["0", "Plan"]) else { return .None }
+    let ran = json_child(j, root, "Actual Total Time") is .Some(_)
+    let p = Plan { ran, planning: number(j, 1, "Planning Time") }
+    let whole = add_step(j, root, 0, 1.0, ran, mut p.steps)
+    p.total = if ran { number(j, 1, "Execution Time") } else { whole }
+    for i in 0..p.steps.len() { p.steps[i].share = if whole > 0.0 { p.steps[i].own / whole } else { 0.0 } }
+    .Some(p)
+}
+
+/// Whether the planner was wrong about the number of rows by ten times or more.
+pub fn Step.surprising(s: Step) -> bool {
+    if s.loops == 0.0 { return false }
+    let real = if s.rows < 1.0 { 1.0 } else { s.rows }
+    let guess = if s.planned < 1.0 { 1.0 } else { s.planned }
+    real >= guess * 10.0 || guess >= real * 10.0
+}

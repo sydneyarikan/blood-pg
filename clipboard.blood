@@ -1,0 +1,32 @@
+/// Puts text on the clipboard.
+namespace blood_pg
+
+/// Gives `text` to `program`, which takes it from its input.
+priv fn hand_over(program: str, args: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args { cmd.args.push(arg.clone()) }
+    try {
+        // These programs stay behind to serve the clipboard, so their output must not be waited for.
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let sent: Option<()> = try child.write_all(std.bytes.of_str(text).view_of())
+        child.close_stdin()
+        let exit = std.sys.IoChild.wait(move child)?
+        sent is .Some(_) && exit == .Code { code: 0 }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Copies `text` with the desktop's own tool, or else through the terminal, and says which: `true`
+/// for a tool. Not every terminal allows the second way, and none says whether it did.
+pub fn copy_out(text: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let ways: Vec<(str, Vec<str>)> = []
+    if !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() { ways.push(("wl-copy", [])) }
+    if !(std.sys.Env.var("DISPLAY") ?? "").is_empty() {
+        ways.push(("xclip", ["-selection", "clipboard"]))
+        ways.push(("xsel", ["-ib"]))
+    }
+    for (program, args) in ways {
+        if std.sys.which(program, .BinaryOnly) is .Some(path) { if hand_over(path, args, text) { return true } }
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(terminal.clip_seq(text)).view_of())
+    false
+}

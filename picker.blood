@@ -1,7 +1,15 @@
-/// The list of saved connections, and the form that adds or changes one.
+/// The list of connections, both saved ones and those found in Docker, and the form that adds or changes one.
 namespace blood_pg
 
-pub enum PickMsg { Pick(u64), Field(u64) }
+pub enum PickMsg {
+    Pick(u64)
+    Field(u64)
+    /// What Docker has. `done` says whether the compose files are included.
+    Found { list: Vec<Found>, done: bool, problem: str }
+    /// It runs now and accepts connections.
+    Started(Found)
+    NotStarted(str)
+}
 
 priv const LABELS: [str; 9] = ["Name", "Host", "Port", "User", "Database", "Password", "or .env file", "  variable in it", "SSL mode"]
 priv const NAME: u64 = 0
@@ -36,6 +44,83 @@ pub struct Picker {
     /// The list changed, and `main` has to save it.
     pub changed: bool = false
     pub rows: u64 = 1
+    pub found: Vec<Found> = []
+    pub searching: bool = false
+    /// Work for the background, which `main` passes on.
+    pub errand: Option<Errand> = .None
+    /// The row to open once its database runs, first asked about and then waited for.
+    pub start: Option<u64> = .None
+    pub starting: bool = false
+    /// Names of found connections that are to be opened read-only.
+    pub guarded: Set<str> = Set.new()
+    /// The connection the user came from, which leaving the list goes back to.
+    pub back: str = ""
+    /// Leave the program, not only the list.
+    pub quit: bool = false
+}
+
+/// The found databases that no saved connection leads to.
+pub fn Picker.extra(p: Picker) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.found.len() {
+        let known = false
+        for s in p.list { if same_place(s, p.found[i]) { known = true } }
+        if !known { out.push(i) }
+    }
+    out
+}
+
+pub fn Picker.count(p: Picker) -> u64 { p.list.len() + p.extra().len() }
+
+/// The database in Docker behind a row, if any.
+pub fn Picker.found_at(p: Picker, row: u64) -> Option<u64> {
+    if row >= p.list.len() {
+        let extra = p.extra()
+        return if row - p.list.len() < extra.len() { .Some(extra[row - p.list.len()]) } else { .None }
+    }
+    for i in 0..p.found.len() { if same_place(p.list[row], p.found[i]) { return .Some(i) } }
+    .None
+}
+
+/// The connection to open for a row.
+pub fn Picker.target(p: Picker, row: u64) -> Option<Saved> {
+    if row < p.list.len() { return .Some(p.list[row].clone()) }
+    let .Some(i) = p.found_at(row) else { return .None }
+    .Some(as_saved(p.found[i], p.guarded.contains(p.found[i].name)))
+}
+
+/// Opens a row, or asks to start its database first.
+priv fn open_row(mut p: Picker, row: u64) -> tui.Action {
+    if p.found_at(row) is .Some(i) {
+        let f = p.found[i].clone()
+        if !f.problem.is_empty() && row >= p.list.len() {
+            tell(mut p, "${f.name}: ${f.problem}", true)
+            return .Redraw
+        }
+        if !(f.state is .Running) {
+            p.start = .Some(row)
+            let how = if f.state is .Stopped { "docker start ${f.label}" } else { "docker compose up -d ${f.service}, in ${f.dir}" }
+            tell(mut p, "Start ${f.name}? (y/n) This runs: $how", false)
+            return .Redraw
+        }
+    }
+    p.chosen = .Some(row)
+    .Quit
+}
+
+priv fn search(mut p: Picker) {
+    p.searching = true
+    p.errand = .Some(.Search)
+}
+
+/// Shows what was found, keeping the selection on the same connection.
+priv fn take_found(mut p: Picker, move list: Vec<Found>) {
+    let row = p.table.selected
+    let name = match p.target(row) { .Some(s) => s.name.clone(), .None => "" }
+    p.found = move list
+    for i in 0..p.count() {
+        if p.target(i) is .Some(s) { if s.name == name { p.table.select(i, p.count(), p.rows) } }
+    }
 }
 
 priv fn form_of(s: Saved, changes: Option<u64>) -> Form {
@@ -137,12 +222,33 @@ priv fn form_key(mut p: Picker, code: u32, mods: u8) -> tui.Action {
 pub fn picker_update(mut p: Picker, move msg: PickMsg) -> tui.Action {
     match move msg {
         .Pick(row) => {
-            if p.deleting { return .None }
-            if p.table.selected == row {
-                p.chosen = .Some(row)
-                return .Quit
+            if p.deleting || p.start is .Some(_) { return .None }
+            if p.table.selected == row { return open_row(mut p, row) }
+            let count = p.count()
+            p.table.select(row, count, p.rows)
+        },
+        .Found { list, done, problem } => {
+            // While a question about a row is open, or its database starts, the rows must not move.
+            if p.start is .None { take_found(mut p, move list) }
+            p.searching = !done
+            if !problem.is_empty() && p.note.is_empty() { tell(mut p, "Docker: $problem", true) }
+        },
+        .Started(f) => {
+            p.starting = false
+            let .Some(row) = std.mem.replace(mut p.start, .None) else { return .Redraw }
+            if p.found_at(row) is .Some(i) { p.found[i] = f.clone() }
+            // Saved connections hide the ones they lead to, so look the row up again.
+            for i in 0..p.count() {
+                if p.found_at(i) is .Some(at) { if p.found[at] == f && (i == row || row >= p.list.len()) {
+                    p.chosen = .Some(i)
+                    return .Quit
+                } }
             }
-            p.table.select(row, p.list.len(), p.rows)
+        },
+        .NotStarted(why) => {
+            p.starting = false
+            p.start = .None
+            tell(mut p, why, true)
         },
         .Field(at) => if p.form.clone() is .Some(f) {
             f.at = at
@@ -162,30 +268,63 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
     }
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
-    if hit(ev, 'q', terminal.MOD_CTRL) || hit(ev, 'c', terminal.MOD_CTRL) { return .Quit }
+    if hit(ev, 'q', terminal.MOD_CTRL) || hit(ev, 'c', terminal.MOD_CTRL) {
+        p.quit = true
+        return .Quit
+    }
+    if p.starting { return .None }
+    if p.start is .Some(row) {
+        p.note = ""
+        if hit(ev, 'y') && p.found_at(row) is .Some(i) {
+            p.starting = true
+            tell(mut p, "Starting ${p.found[i].name}…", false)
+            p.errand = .Some(.Start(p.found[i].clone()))
+        } else {
+            p.start = .None
+        }
+        return .Redraw
+    }
     if p.form is .Some(_) { return form_key(mut p, code, mods) }
     let here = p.table.selected
-    let any = here < p.list.len()
+    let total = p.count()
+    let any = here < total
+    let saved = here < p.list.len()
     if p.deleting {
         p.deleting = false
         tell(mut p, "", false)
-        if hit(ev, 'y') && any {
+        if hit(ev, 'y') && saved {
             tell(mut p, "Removed ${p.list[here].name}", false)
             let _ = try p.list.remove(here)
-            p.table.clamp(p.list.len(), p.rows)
+            let left = p.count()
+            p.table.clamp(left, p.rows)
             p.changed = true
         }
         return .Redraw
     }
     if hit(ev, 'q') || hit(ev, terminal.KEY_ESCAPE) { return .Quit }
+    if hit(ev, 'r') {
+        p.note = ""
+        search(mut p)
+        return .Redraw
+    }
     if hit(ev, 'a') {
         p.note = ""
         p.form = .Some(form_of(Saved { name: "", user: "", database: "" }, .None))
     } else if !any {
         return .None
     } else if hit(ev, terminal.KEY_ENTER) {
-        p.chosen = .Some(here)
-        return .Quit
+        return open_row(mut p, here)
+    } else if !saved && (hit(ev, 's') || hit(ev, 'e')) {
+        // Saving keeps the password in the connections file, so the form shows it first.
+        p.note = ""
+        if p.target(here) is .Some(s) { p.form = .Some(form_of(s, .None)) }
+    } else if !saved && hit(ev, 'w') {
+        if p.target(here) is .Some(s) {
+            if s.read_only { let _ = p.guarded.remove(s.name) } else { let _ = p.guarded.insert(s.name.clone()) }
+            tell(mut p, if s.read_only { "${s.name} can now be changed" } else { "${s.name} is read-only until you leave blood-pg" }, false)
+        }
+    } else if !saved && hit(ev, 'd') {
+        tell(mut p, "This one comes from Docker, so there is nothing to remove here.", false)
     } else if hit(ev, 'e') {
         p.note = ""
         p.form = .Some(form_of(p.list[here], .Some(here)))
@@ -196,7 +335,7 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
     } else if hit(ev, 'd') {
         p.deleting = true
         tell(mut p, "Remove ${p.list[here].name} from this list? The database itself is not touched. (y/n)", true)
-    } else if !p.table.handle_key(ev, p.list.len(), p.rows) {
+    } else if !p.table.handle_key(ev, total, p.rows) {
         return .None
     }
     .Redraw
@@ -225,17 +364,35 @@ priv fn draw_form(f: Form, mut v: tui.View<PickMsg>) {
 
 priv fn draw_saved(p: Picker, mut v: tui.View<PickMsg>) {
     let th = v.theme()
-    v.text("Connections", height: .fixed(1), foreground: th.title.foreground, bold: true)
-    if p.list.is_empty() { v.text("None yet. Press a to add one.", height: .fixed(1), foreground: th.quiet.foreground) }
-    let (first, end) = p.table.visible_bounds(p.list.len(), p.rows)
+    let total = p.count()
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text("Connections", width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+        if p.searching { v.text("looking in Docker and your projects…", height: .fixed(1), foreground: th.quiet.foreground) }
+    }
+    if total == 0 { v.text(if p.searching { "None saved yet." } else { "None found. Press a to add one, or r to search again." }, height: .fixed(1), foreground: th.quiet.foreground) }
+    let (first, end) = p.table.visible_bounds(total, p.rows)
+    let wide: u64 = 20
+    for i in 0..total { if p.target(i) is .Some(s) { wide = std.num.max(wide, ui.tokens.str_width_with(s.name, .Unicode)) } }
+    let label = std.num.min(wide, std.num.max<u64>(v.width().to_u64() / 3, 10)).to_u16()
     for i in first..end {
-        let s = p.list[i]
+        let .Some(s) = p.target(i) else { continue }
         let on = i == p.table.selected
+        let found = p.found_at(i)
         v.indexed(i) { v =>
             v.row_keyed("s", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
-                v.text_untrusted(s.name, width: .fixed(20), height: .fixed(1), foreground: th.accent.foreground, bold: on)
-                v.text_untrusted("${s.user}@${s.host}:${s.port}/${s.database}", width: .Fill, height: .fixed(1), foreground: th.text.foreground, cut: .Middle)
+                v.text_untrusted(s.name, width: .fixed(label), height: .fixed(1), foreground: th.accent.foreground, bold: on)
+                let useless = match found { .Some(at) => !p.found[at].problem.is_empty(), .None => false }
+                v.text_untrusted(if useless { p.found[found ?? 0].problem.clone() } else { "${s.user}@${s.host}:${s.port}/${s.database}" }, width: .Fill, height: .fixed(1), foreground: if useless { th.faint.foreground } else { th.text.foreground }, cut: if useless { .Right } else { .Middle })
+                if s.name == p.back { v.text("open now", height: .fixed(1), foreground: th.warn.foreground) }
                 if s.read_only { v.text("read-only", height: .fixed(1), foreground: th.ok.foreground) }
+                if i < p.list.len() { v.text("saved", height: .fixed(1), foreground: th.quiet.foreground) }
+                if found is .Some(at) {
+                    match p.found[at].state {
+                        .Running => v.text("● running", height: .fixed(1), foreground: th.ok.foreground),
+                        .Stopped => v.text("○ stopped", height: .fixed(1), foreground: th.quiet.foreground),
+                        .Missing => v.text("○ not created", height: .fixed(1), foreground: th.quiet.foreground),
+                    }
+                }
             }
             v.on_click(.Pick(i))
         }
@@ -247,7 +404,8 @@ pub fn draw_picker(mut p: Picker, mut v: tui.View<PickMsg>) {
     let cols = v.width().to_u64()
     let height = v.height().to_u64()
     p.rows = if height > 6 { height - 6 } else { 1 }
-    p.table.clamp(p.list.len(), p.rows)
+    let total = p.count()
+    p.table.clamp(total, p.rows)
     v.col(width: .Fill, height: .Fill) { mut v =>
         v.row(width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { v =>
             v.text("blood-pg", foreground: th.accent.foreground, bold: true)
@@ -262,9 +420,9 @@ pub fn draw_picker(mut p: Picker, mut v: tui.View<PickMsg>) {
             tui.kit.KeyHint { key: "tab", label: "next field" }, tui.kit.KeyHint { key: "space", label: "switch read-only" },
             tui.kit.KeyHint { key: "enter", label: "save" }, tui.kit.KeyHint { key: "esc", label: "back" },
         ] } else { [
-            tui.kit.KeyHint { key: "enter", label: "open" }, tui.kit.KeyHint { key: "a", label: "add" },
+            tui.kit.KeyHint { key: "enter", label: "open" }, tui.kit.KeyHint { key: "a", label: "add" }, tui.kit.KeyHint { key: "s", label: "save" },
             tui.kit.KeyHint { key: "e", label: "edit" }, tui.kit.KeyHint { key: "w", label: "read-only on/off" },
-            tui.kit.KeyHint { key: "d", label: "remove" }, tui.kit.KeyHint { key: "q", label: "quit" },
+            tui.kit.KeyHint { key: "d", label: "remove" }, tui.kit.KeyHint { key: "r", label: "search again" }, tui.kit.KeyHint { key: "q", label: if p.back.is_empty() { "quit" } else { "back" } },
         ] }
         tui.kit.key_hints(mut v, "hints", fitting(move keys, cols))
     }

@@ -1,0 +1,55 @@
+/// Queries kept under a name, per database, in a file only the user can read.
+namespace blood_pg
+
+@derive(std.Json, Eq)
+pub struct NamedQuery { pub place: str, pub name: str, pub sql: str }
+
+@derive(std.Json)
+priv struct QueryFile { queries: Vec<NamedQuery> }
+
+/// Beside the saved connections.
+pub fn queries_path() -> Option<str> needs { std.sys.Env } {
+    match saved_path() { .Some(path) => .Some(std.path.join(std.path.parent(path) ?? ".", "queries.json")), .None => .None }
+}
+
+priv fn read_queries(path: str) -> Result<Vec<NamedQuery>, str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .Ok([]) }
+        let file = std.json.decode<QueryFile>(std.sys.Fs.read_text(path)?)?
+        .Ok(file.queries.clone())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read $path: $kind"),
+        std.Malformed { .. } => .Err("$path is not UTF-8 text"),
+        std.json.Bad { .. } => .Err("$path is not valid; fix or remove it"),
+    }
+}
+
+/// The queries kept for `place`, by name.
+pub fn load_queries(path: str, place: str) -> Result<Vec<NamedQuery>, str> needs { std.sys.Fs } {
+    match read_queries(path) {
+        .Err(why) => .Err(why.clone()),
+        .Ok(all) => {
+            let out: Vec<NamedQuery> = []
+            for q in all { if q.place == place { out.push(q.clone()) } }
+            out.sort_by { x, y => x.name.lower().cmp(y.name.lower()) }
+            .Ok(out)
+        },
+    }
+}
+
+/// Keeps `sql` as `name`, or forgets that name when `sql` is `None`. It reads the file again
+/// first, because another window may have changed it.
+pub fn store_query(path: str, place: str, name: str, sql: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let all: Vec<NamedQuery> = match read_queries(path) { .Ok(all) => all.clone(), .Err(why) => return .Some(why.clone()) }
+    all.retain { q => q.place != place || q.name != name }
+    if sql is .Some(text) { all.push(NamedQuery { place: place.clone(), name: name.clone(), sql: text.clone() }) }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let text = std.json.format_pretty(std.json.encode(QueryFile { queries: all }))?
+        std.sys.Fs.write(path, std.bytes.of_str("$text\n"))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => Option.Some("cannot save $path: $kind"),
+        std.json.Bad { .. } => Option.Some("cannot save $path"),
+    }
+}

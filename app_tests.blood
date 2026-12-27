@@ -32,7 +32,7 @@ priv fn screen(mut a: App, cols: u16, rows: u16) -> tui.TestApp<Msg> {
 
 priv fn asked(a: App) -> str {
     if a.jobs.is_empty() { return "" }
-    match a.jobs[a.jobs.len() - 1] { .Run { sql, .. } => sql.clone(), .More => "more", .Tables => "tables", .Export { path, .. } => path.clone() }
+    match a.jobs[a.jobs.len() - 1] { .Run { sql, .. } => sql.clone(), .More => "more", .Tables => "tables", .Export { path, .. } | .Peek { path, .. } => path.clone(), .Change { sql } | .Import { sql, .. } | .Plan { sql, .. } => sql.clone() }
 }
 
 test "the screen shows the place, tables and results" {

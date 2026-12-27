@@ -1,0 +1,70 @@
+/// A small drawing area of characters, for charts and the map.
+namespace blood_pg
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Plain, Quiet, Accent, Good, Warn, Bad, Picked }
+
+pub struct Paint {
+    pub cols: u64
+    pub rows: u64
+    /// One character per cell; 0 follows a wide one.
+    priv cells: Vec<u32>
+    priv tones: Vec<Tone>
+}
+
+pub fn Paint.new(cols: u64, rows: u64) -> Paint {
+    let p = Paint { cols, rows, cells: [], tones: [] }
+    for _i in 0..cols * rows {
+        p.cells.push(' ')
+        p.tones.push(.Plain)
+    }
+    p
+}
+
+pub fn Paint.put(mut p: Paint, x: u64, y: u64, c: u32, tone: Tone) {
+    if x >= p.cols || y >= p.rows { return }
+    p.cells[y * p.cols + x] = c
+    p.tones[y * p.cols + x] = tone
+}
+
+/// Writes `text` in at most `room` cells, ending in `…` when it is cut, and returns its width.
+pub fn Paint.write(mut p: Paint, x: u64, y: u64, text: str, room: u64, tone: Tone) -> u64 {
+    let clean = terminal.sanitize_visible(one_line(text))
+    let cut = ui.tokens.str_width_with(clean, .Unicode) > room
+    let limit = if cut && room > 0 { room - 1 } else { room }
+    let used: u64 = 0
+    for c in clean.chars() {
+        let w = ui.tokens.scalar_width(c)
+        if w == 0 { continue }
+        if used + w > limit { break }
+        p.put(x + used, y, c, tone)
+        if w == 2 { p.put(x + used + 1, y, 0, tone) }
+        used += w
+    }
+    if cut && room > 0 {
+        p.put(x + used, y, '…', tone)
+        used += 1
+    }
+    used
+}
+
+pub fn draw_paint(p: Paint, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    for y in 0..p.rows {
+        v.indexed(y) { v =>
+            v.rich { v =>
+                let x: u64 = 0
+                while x < p.cols {
+                    let tone = p.tones[y * p.cols + x]
+                    let run: str = ""
+                    while x < p.cols && p.tones[y * p.cols + x] == tone {
+                        if p.cells[y * p.cols + x] != 0 { std.text.push_scalar(mut run, p.cells[y * p.cols + x]) }
+                        x += 1
+                    }
+                    let pen = match tone { .Plain => th.text, .Quiet => th.quiet, .Accent | .Picked => th.accent, .Good => th.ok, .Warn => th.warn, .Bad => th.danger }
+                    v.span(run, tui.Style { foreground: pen.foreground, background: if tone is .Picked { th.selected } else { tui.Color {} }, bold: tone is .Picked })
+                }
+            }
+        }
+    }
+}

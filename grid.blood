@@ -1,0 +1,246 @@
+/// A result on screen, and what can be made of it: other orders, copies and new queries.
+namespace blood_pg
+
+pub struct Grid {
+    pub title: str = ""
+    pub columns: Vec<Column> = []
+    pub widths: Vec<u16> = []
+    pub rows: Vec<Vec<Option<str>>> = []
+    /// Which rows to show, in order.
+    pub view: Vec<u64> = []
+    pub more: bool = false
+    /// There were more rows, but they can no longer be read.
+    pub cut: bool = false
+    /// All rows there were, once an export has read past the ones here.
+    pub total: Option<u64> = .None
+    pub table: tui.kit.TableState = tui.kit.TableState {}
+    /// The selected column, and the first one on screen.
+    pub column: u64 = 0
+    pub left: u64 = 0
+    /// The query it came from, when that can run again inside another one.
+    pub base: str = ""
+    /// The column it is sorted by, and whether from high to low.
+    pub sort: Option<(u64, bool)> = .None
+    pub find: str = ""
+    /// Whether the server did the sorting and searching.
+    pub by_server: bool = false
+}
+
+/// The row that is selected, counted as in `rows`.
+pub fn Grid.at(g: Grid) -> Option<u64> { if g.table.selected < g.view.len() { .Some(g.view[g.table.selected]) } else { .None } }
+
+pub fn Grid.cell(g: Grid) -> Option<str> {
+    let .Some(r) = g.at() else { return .None }
+    if g.column < g.rows[r].len() { g.rows[r][g.column].clone() } else { .None }
+}
+
+/// Types whose text sorts the way PostgreSQL sorts their values.
+priv fn sorts_as_text(c: Column) -> bool {
+    for oid in [pg.TEXT, pg.VARCHAR, 1042u32, 19, pg.BOOL, pg.DATE, pg.TIME, pg.TIMESTAMP, pg.TIMESTAMPTZ, pg.UUID] { if c.type_oid == oid { return true } }
+    false
+}
+
+/// Whether the rows here are all there are, so that no query is needed to sort and search them.
+pub fn Grid.whole(g: Grid) -> bool { !g.more && !g.cut && g.total is .None && !g.by_server }
+
+/// Whether sorting by `sort` has to be left to the server.
+pub fn Grid.needs_server(g: Grid, sort: Option<(u64, bool)>) -> bool {
+    if g.base.is_empty() { return false }
+    if !g.whole() { return true }
+    match sort { .Some(s) => !g.columns[s.0].numeric && !sorts_as_text(g.columns[s.0]), .None => false }
+}
+
+priv fn compare_cells(x: str, y: str, numeric: bool) -> std.Ordering {
+    if numeric {
+        let a: Option<f64> = try std.num.parse_f64(x)
+        let b: Option<f64> = try std.num.parse_f64(y)
+        // NaN counts as larger than any number.
+        if a is .Some(p) { if b is .Some(q) {
+            if p < q || (q != q && p == p) { return .Less }
+            if p > q || (p != p && q == q) { return .Greater }
+            // Too many digits to tell apart as numbers.
+            if x.len() != y.len() && !x.contains(".") && !y.contains(".") {
+                return if x.starts_with("-") { y.len().cmp(x.len()) } else { x.len().cmp(y.len()) }
+            }
+            return if x.starts_with("-") { y.cmp(x) } else { x.cmp(y) }
+        } }
+    }
+    match x.lower().cmp(y.lower()) { .Equal => x.cmp(y), other => other }
+}
+
+/// Works out `view` from `find` and `sort`. Empty values come last either way.
+pub fn arrange(mut g: Grid) {
+    let needle = g.find.lower()
+    let order: Vec<u64> = []
+    for r in 0..g.rows.len() {
+        let fits = needle.is_empty()
+        for c in g.rows[r] { if !fits { if c is .Some(text) { fits = text.lower().contains(needle) } } }
+        if fits { order.push(r) }
+    }
+    if g.sort is .Some((column, down)) {
+        let numeric = g.columns[column].numeric
+        order.sort_by { a, b =>
+            let x = g.rows[a][column].clone()
+            let y = g.rows[b][column].clone()
+            let by_value: std.Ordering = match x {
+                .None => if y is .None { .Equal } else { .Greater },
+                .Some(p) => match y {
+                    .None => .Less,
+                    .Some(q) => if down { compare_cells(q, p, numeric) } else { compare_cells(p, q, numeric) },
+                },
+            }
+            match by_value { .Equal => a.cmp(b), other => other }
+        }
+    }
+    g.view = move order
+}
+
+/// `base` as a query that sorts and searches all of its rows.
+pub fn arranged_sql(base: str, sort: Option<(u64, bool)>, find: str) -> str {
+    if sort is .None && find.is_empty() { return base.clone() }
+    // On lines of their own, so that a comment at the end of `base` does not swallow the bracket.
+    let out = "SELECT * FROM (\n$base\n) AS blood_pg_rows"
+    if !find.is_empty() {
+        let pattern = find.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        out.push("\nWHERE blood_pg_rows::text ILIKE ${literal("%$pattern%")}")
+    }
+    if sort is .Some((column, down)) { out.push("\nORDER BY ${column + 1}${if down { " DESC" } else { "" }} NULLS LAST") }
+    out
+}
+
+/// The table all columns come from, or 0 when they come from several or from expressions.
+priv fn only_table(g: Grid) -> u32 {
+    if g.columns.is_empty() { return 0 }
+    let table = g.columns[0].table
+    for c in g.columns { if c.table != table || c.number == 0 { return 0 } }
+    table
+}
+
+priv fn full_name(o: Object) -> str { "${quoted(o.schema)}.${quoted(o.name)}" }
+
+/// A row with tabs between its values, as spreadsheets take it.
+pub fn row_as_text(row: Vec<Option<str>>) -> str {
+    let out: Vec<str> = []
+    for c in row { out.push((c.clone() ?? "").replace("\t", " ").replace("\r\n", " ").replace("\n", " ")) }
+    std.text.join(out, "\t")
+}
+
+/// Whether `text` can stand in JSON as a number.
+priv fn is_json_number(text: str) -> bool { match read_json(text) { .Some(j) => j[0].kind is .Number, .None => false } }
+
+pub fn row_as_json(columns: Vec<Column>, row: Vec<Option<str>>) -> str {
+    let out = "{"
+    for i in 0..columns.len() {
+        if i > 0 { out.push(", ") }
+        out.push("${std.json.encode(columns[i].name)}: ")
+        out.push(match row[i] {
+            .None => "null",
+            .Some(text) => {
+                let oid = columns[i].type_oid
+                if oid == pg.BOOL { if text == "t" { "true" } else { "false" } }
+                else if (oid == pg.JSON || oid == pg.JSONB) && read_json(text) is .Some(_) { text.clone() }
+                else if columns[i].numeric && is_json_number(text) { text.clone() }
+                else { std.json.encode(text) }
+            },
+        })
+    }
+    out.push("}")
+    out
+}
+
+priv fn value_sql(c: Column, value: Option<str>) -> str {
+    match value {
+        .None => "NULL",
+        .Some(text) => if c.numeric && is_json_number(text) { text.clone() } else { literal(text) },
+    }
+}
+
+/// An `INSERT` that adds this row again. Without one table to name, it leaves a name to fill in.
+pub fn row_as_insert(cat: Catalog, g: Grid, row: Vec<Option<str>>) -> str {
+    let table = cat.relation(only_table(g))
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    for i in 0..g.columns.len() {
+        let c = g.columns[i]
+        // The result may call a column something else than the table does.
+        let name = match table { .Some(o) => cat.objects[o].column(c.number) ?? c.name.clone(), .None => c.name.clone() }
+        names.push(quoted(name))
+        values.push(value_sql(c, row[i]))
+    }
+    "INSERT INTO ${match table { .Some(o) => full_name(cat.objects[o]), .None => "table_name" }} (${std.text.join(names, ", ")}) VALUES (${std.text.join(values, ", ")});"
+}
+
+/// Where the column numbered `number` of `table` is in the result: `Err` says whether it is
+/// missing or there more than once, which happens when a table is joined with itself.
+priv fn place_of(g: Grid, table: u32, number: u64) -> Result<u64, bool> {
+    let found: Option<u64> = .None
+    for i in 0..g.columns.len() {
+        if g.columns[i].table != table || g.columns[i].number != number { continue }
+        if found is .Some(_) { return .Err(true) }
+        found = .Some(i)
+    }
+    match found { .Some(i) => .Ok(i), .None => .Err(false) }
+}
+
+/// A query for the row that the selected cell refers to, and a title for it.
+pub fn follow_sql(cat: Catalog, g: Grid) -> Result<(str, str), str> {
+    let .Some(r) = g.at() else { return .Err("There is no row to follow") }
+    let c = g.columns[g.column]
+    let why = "${c.name} is not a foreign key"
+    if c.table == 0 { return .Err("${c.name} does not come straight from a table") }
+    for link in cat.links {
+        if link.from != c.table || !link.columns.contains(c.number) { continue }
+        let .Some(o) = cat.relation(link.to) else { continue }
+        let target = cat.objects[o].clone()
+        let parts: Vec<str> = []
+        for i in 0..link.columns.len() {
+            // The selected cell itself, even when its table is in the result twice.
+            let at = if link.columns[i] == c.number { g.column } else { match place_of(g, c.table, link.columns[i]) {
+                .Ok(at) => at,
+                .Err(_) => {
+                    why = "This key has several columns, and the result does not have each of them once"
+                    break
+                },
+            } }
+            let .Some(value) = g.rows[r][at].clone() else { return .Err("${g.columns[at].name} is NULL, so it refers to nothing") }
+            let .Some(name) = target.column(link.targets[i]) else { break }
+            parts.push("${quoted(name)} = ${literal(value)}")
+        }
+        if parts.len() == link.columns.len() {
+            return .Ok(("SELECT * FROM ${full_name(target)} WHERE ${std.text.join(parts, " AND ")}", "${target.schema}.${target.name}"))
+        }
+    }
+    .Err(why)
+}
+
+/// An `UPDATE` that changes the selected cell to `value`, and nothing else. It finds the row by
+/// its primary key and only if the cell still holds what the screen shows.
+pub fn change_sql(cat: Catalog, g: Grid, value: Option<str>) -> Result<str, str> {
+    let .Some(r) = g.at() else { return .Err("There is no row to change") }
+    let c = g.columns[g.column]
+    let found: Option<u64> = if c.table == 0 { .None } else { cat.relation(c.table) }
+    let .Some(o) = found else { return .Err("${c.name} does not come straight from a table, so it cannot be changed here") }
+    let table = cat.objects[o].clone()
+    if !table.detail.ends_with("table") { return .Err("${table.name} is a ${table.detail}; only tables can be changed here") }
+    let keys = cat.keys.lookup(c.table) ?? []
+    if keys.is_empty() { return .Err("${table.name} has no primary key, so its rows cannot be told apart") }
+    if place_of(g, c.table, c.number).is_err() { return .Err("${table.name} is in this result more than once, so the row is not certain") }
+    let .Some(name) = table.column(c.number) else { return .Err("The columns of ${table.name} have changed; press r in the table list") }
+    let out = "UPDATE ${full_name(table)}\nSET ${quoted(name)} = ${match value { .Some(text) => literal(text), .None => "NULL" }}\nWHERE "
+    for i in 0..keys.len() {
+        let key = table.column(keys[i]) ?? "?"
+        let at = match place_of(g, c.table, keys[i]) {
+            .Ok(at) => at,
+            .Err(twice) => return .Err(if twice { "${table.name} is in this result more than once, so the row is not certain" } else { "The result needs the primary key too: add $key to the query" }),
+        }
+        if i > 0 { out.push("\n  AND ") }
+        let .Some(held) = g.rows[r][at].clone() else { return .Err("This row has no $key, so it is not a row of ${table.name}") }
+        out.push("${quoted(key)} = ${literal(held)}")
+    }
+    // `format` writes a value just as results show it, also for types without an equality.
+    out.push(match g.rows[r][g.column] {
+        .Some(old) => "\n  AND pg_catalog.format('%s', ${quoted(name)}) = ${literal(old)}",
+        .None => "\n  AND ${quoted(name)} IS NULL",
+    })
+    .Ok("$out\nRETURNING ${quoted(name)}")
+}

@@ -1,0 +1,95 @@
+/// Reads JSON into a flat list of lines, which is easy to search, fold and draw.
+namespace blood_pg
+
+pub struct JsonLine {
+    pub depth: u64
+    /// The name inside an object, or the position inside an array.
+    pub key: str
+    pub kind: std.json.Kind
+    /// A text without its quotes, or a number, `true`, `false` or `null` as written.
+    pub text: str
+    /// Past the last line that belongs to this one.
+    pub end: u64
+    /// How many values an object or array has.
+    pub count: u64 = 0
+    /// Where the value is in the source.
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+priv fn add_json(mut p: std.json.Pull, mut out: Vec<JsonLine>, depth: u64, key: str) fails { std.json.Bad } {
+    let kind = p.peek_kind()?
+    let at = out.len()
+    out.push(JsonLine { depth, key: key.clone(), kind, text: "", end: at + 1, from: p.offset() })
+    match kind {
+        .Object => {
+            p.enter_object()?
+            while true {
+                let .Some(raw) = p.next_field_key()? else { break }
+                let name = std.json.key_str(raw)?
+                add_json(mut p, mut out, depth + 1, name)?
+                out[at].count += 1
+            }
+        },
+        .Array => {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                let position = "${out[at].count}"
+                add_json(mut p, mut out, depth + 1, position)?
+                out[at].count += 1
+            }
+        },
+        .Str => out[at].text = p.read_str()?,
+        .Number | .Bool | .Null => out[at].text = std.text.from_utf8_slice(p.read_raw()?) ?? "",
+    }
+    out[at].end = out.len()
+    out[at].to = p.offset()
+}
+
+/// The lines of `text`, the whole value first, or `None` when it is not JSON.
+pub fn read_json(text: str) -> Option<Vec<JsonLine>> {
+    try {
+        let source = std.bytes.of_str(text)
+        let p = std.json.Pull.new(source.view_of())
+        let out: Vec<JsonLine> = []
+        add_json(mut p, mut out, 0, "")?
+        if p.at_end() { Option.Some(out) } else { Option.None }
+    } catch { std.json.Bad { .. } => Option.None }
+}
+
+/// The value called `key` inside the object at `at`.
+pub fn json_child(lines: Vec<JsonLine>, at: u64, key: str) -> Option<u64> {
+    if at >= lines.len() { return .None }
+    let i = at + 1
+    while i < lines[at].end {
+        if lines[i].key == key { return .Some(i) }
+        i = lines[i].end
+    }
+    .None
+}
+
+/// Every value directly inside the one at `at`.
+pub fn json_children(lines: Vec<JsonLine>, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = at + 1
+    while i < lines[at].end {
+        out.push(i)
+        i = lines[i].end
+    }
+    out
+}
+
+/// Follows `keys` from `at`.
+pub fn json_find(lines: Vec<JsonLine>, at: u64, keys: Vec<str>) -> Option<u64> {
+    let here = at
+    for key in keys {
+        let .Some(next) = json_child(lines, here, key) else { return .None }
+        here = next
+    }
+    .Some(here)
+}
+
+/// The text found by following `keys`, or an empty one.
+pub fn json_text(lines: Vec<JsonLine>, at: u64, keys: Vec<str>) -> str {
+    match json_find(lines, at, keys) { .Some(i) => if lines[i].kind is .Null { "" } else { lines[i].text.clone() }, .None => "" }
+}
