@@ -1,0 +1,163 @@
+namespace blood_pg
+
+priv fn shop_catalog() -> Catalog {
+    let c = Catalog {}
+    for w in ["select", "from", "where", "order", "table", "group", "with", "as"] { let _ = c.reserved.insert(w.clone()) }
+    c.keywords = ["select", "from", "where", "order", "table", "group", "with", "as", "name", "by", "update", "set", "insert", "into", "join", "on", "drop", "forward", "and"]
+    let customers = Object.new(.Relation, "public", "customers", "table", true)
+    customers.fields = [Field.new("id", "integer"), Field.new("name", "text"), Field.new("created_at", "date"), Field.new("order", "integer")]
+    let orders = Object.new(.Relation, "public", "orders", "table", true)
+    orders.fields = [Field.new("id", "integer"), Field.new("customer_id", "integer"), Field.new("Total", "numeric")]
+    let big = Object.new(.Relation, "sales", "big", "view", false)
+    big.fields = [Field.new("amount", "numeric")]
+    let pg_class = Object.new(.Relation, "pg_catalog", "pg_class", "table", true)
+    pg_class.fields = [Field.new("relname", "name")]
+    c.objects = [
+        customers, orders, big, pg_class,
+        Object.new(.Schema, "sales", "sales", "schema", true),
+        Object.new(.Function, "pg_catalog", "count", "bigint", true),
+        Object.new(.Function, "sales", "tax", "numeric", false),
+        Object.new(.Type, "pg_catalog", "int4", "type", true),
+        Object.new(.Type, "public", "mood", "enum", true),
+        Object.new(.Index, "public", "customers_pkey", "index", true),
+        Object.new(.Role, "", "tester", "role", true),
+    ]
+    c
+}
+
+/// What is offered at the `|` in `text`, as it would be written.
+priv fn at(text: str, asked: bool = false) -> Vec<str> {
+    let caret = text.find("|") ?? 0
+    let out: Vec<str> = []
+    if complete(shop_catalog(), text.replace("|", ""), caret, asked) is .Some(c) { for s in c.items { out.push(s.insert.clone()) } }
+    out
+}
+
+priv fn first(text: str) -> str {
+    let all = at(text)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+test "tables come after FROM, JOIN, UPDATE, INTO and a comma" {
+    for text in ["select * from cu|", "select 1 from orders join cu|", "update cu|", "insert into cu|", "select * from orders o, cu|", "drop table cu|"] {
+        assert first(text) == "customers"
+    }
+    assert first("select * from bi|") == "sales.big"
+    assert !at("select * from c|").contains("count(")
+}
+
+test "columns come from the tables in the query, even those named later" {
+    assert first("select na| from customers") == "name"
+    assert first("select * from customers where cre|") == "created_at"
+    assert at("select amo| from customers").is_empty()
+    assert first("insert into customers (na|") == "name"
+    assert first("update customers set na|") == "name"
+}
+
+test "an alias, table or schema limits what follows its dot" {
+    assert at("select c.| from customers c join orders o on true") == ["id", "name", "\"order\"", "created_at"]
+    assert at("select o.cu| from customers c join orders o on true") == ["customer_id"]
+    assert at("select * from customers as c where c.na|") == ["name"]
+    assert at("select * from sales.|") == ["big"]
+    assert at("select sales.t|") == ["tax("]
+    assert at("select b.am| from sales.big b") == ["amount"]
+    assert at("select x.| from customers c").is_empty()
+}
+
+test "names are quoted only when they must be" {
+    assert first("select tot| from orders") == "\"Total\""
+    assert first("select \"To| from orders") == "\"Total\""
+    assert first("select ord| from customers") == "\"order\""
+}
+
+test "types, indexes and roles come where they belong" {
+    assert first("select '1'::mo|") == "mood"
+    assert at("select 1::in|").contains("int4")
+    assert first("drop index cust|") == "customers_pkey"
+    assert at("alter table customers owner to te|") == ["tester"]
+}
+
+test "keywords follow the case being typed" {
+    assert first("sel|") == "select"
+    assert first("SEL|") == "SELECT"
+    assert first("select * from customers wh|") == "where"
+    assert first("select * from customers c WH|") == "WHERE"
+}
+
+test "nothing is offered in strings, comments, numbers or inside a word" {
+    for text in ["select 'cu|", "select 'it''s cu|", "-- cu|", "/* cu|", r#"select $$ cu|"#, "select 12|", "select 1.|", "select cu|st", "|", "select |", "select * from customers;|"] {
+        assert at(text).is_empty()
+    }
+    assert first("select 'a' from cu|") == "customers"
+    assert first("select 1 -- note\nfrom cu|") == "customers"
+}
+
+test "only the statement around the caret counts" {
+    assert at("select * from orders; select c.| from customers c; select 1").contains("created_at")
+    assert !at("select * from orders; select cust| from customers").contains("customer_id")
+}
+
+test "WITH names and subquery aliases are offered" {
+    assert first("with recent as (select 1) select * from rec|") == "recent"
+    assert first("select su| from (select id from customers) sub") == "sub"
+}
+
+test "Ctrl-Space asks without a word" {
+    assert at("select | from customers", true).contains("name")
+    assert at("select * from |", true).contains("customers")
+}
+
+test "a finished word is left alone" {
+    assert at("select * from orders|").is_empty()
+}
+
+test "no text makes it fail" {
+    let text = "with a as (select 'x', \"Q\", e'\\'' from t, (select 1) s where é.b::c = $$ d $$) /* /* */ */ update b set c = 1. -- z\n; select a.b.c from d,"
+    for i in 0..text.len() + 1 {
+        if !text.is_char_boundary(i) { continue }
+        if complete(shop_catalog(), text, i, true) is .Some(c) { assert c.from <= i && c.to == i && !c.items.is_empty() }
+        let _ = complete(shop_catalog(), text[..i].clone(), i, true)
+        let _ = complete(shop_catalog(), text[i..].clone(), 0, true)
+    }
+}
+
+test "Tab completes, Enter still starts a line, and arrows choose" {
+    let a = sample()
+    a.catalog = shop_catalog()
+    write(mut a, "select * from cu")
+    assert screen(mut a, 100, 30).contains("customers  table")
+    let _ = press(mut a, terminal.KEY_TAB)
+    assert a.editor.text() == "select * from customers" && a.pane is .Editor && a.completion is .None
+    write(mut a, " wh")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.editor.text() == "select * from customers wh\n"
+    write(mut a, "o")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.editor.text().ends_with("\non")
+    // Without suggestions, Tab moves to the next pane as before.
+    let _ = press(mut a, terminal.KEY_TAB)
+    assert a.pane is .Results
+}
+
+test "Escape closes the suggestions and undo takes one back" {
+    let a = sample()
+    a.catalog = shop_catalog()
+    write(mut a, "select * from cu")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.completion is .None
+    write(mut a, "s")
+    let _ = press(mut a, terminal.KEY_TAB)
+    let _ = press(mut a, 'z', terminal.MOD_CTRL)
+    assert a.editor.text() == "select * from cus"
+}
+
+test "suggestions fit awkward sizes" {
+    for size in [(100u16, 30u16), (80, 24), (40, 10), (24, 6), (3, 3), (1, 1)] {
+        let a = sample()
+        a.catalog = shop_catalog()
+        write(mut a, "select * from customers where customers.i\n\n\n\n\n\n\n\n\n\n\n\n\n\n and customers.c")
+        let t = screen(mut a, size.0, size.1)
+        assert t.rt.grid.cols == size.0.to_u64()
+    }
+}

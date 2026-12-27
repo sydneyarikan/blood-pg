@@ -89,10 +89,69 @@ priv fn draw_side(a: App, mut v: tui.View<Msg>) {
     }
 }
 
+/// Keeps `editor_left` and `editor_top` equal to the toolkit's own scrolling, which it does not
+/// tell. The suggestions need them to appear beside the caret.
+priv fn follow_caret(mut a: App, width: u64, height: u64) {
+    let (x, y) = a.editor.cursor_coords()
+    let left = if x < a.editor_left { x } else if x - a.editor_left >= width { x - width + 1 } else { a.editor_left }
+    let longest = x
+    let lines = a.editor.text().lines()
+    if y < lines.len() { longest = std.num.max(x, ui.tokens.str_width_with(lines[y], .Unicode)) }
+    a.editor_left = std.num.min(left, if longest + 1 > width { longest + 1 - width } else { 0 })
+    let top = if y < a.editor_top { y } else if y >= a.editor_top + height { y - height + 1 } else { a.editor_top }
+    let count = std.num.max(a.editor.line_count(), y + 1)
+    a.editor_top = std.num.min(top, if count > height { count - height } else { 0 })
+}
+
+/// Draws the suggestions under the caret, or above it when there is no room below.
+/// `left` and `top` are where the editor's text starts on the screen.
+priv fn draw_suggestions(mut a: App, left: u64, top: u64, mut v: tui.View<Msg>) {
+    let .Some(c) = a.completion.clone() else { return }
+    let th = v.theme()
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let shown = std.num.min(c.items.len(), SUGGESTIONS)
+    if cols < 24 || rows < shown + 2 { return }
+    a.completion_table.clamp(c.items.len(), SUGGESTIONS)
+    let (first, end) = a.completion_table.visible_bounds(c.items.len(), SUGGESTIONS)
+    let label: u64 = 8
+    let detail: u64 = 0
+    for s in c.items {
+        label = std.num.max(label, ui.tokens.str_width_with(s.label, .Unicode))
+        detail = std.num.max(detail, ui.tokens.str_width_with(s.detail, .Unicode))
+    }
+    label = std.num.min(label, 36)
+    let width = std.num.min(label + (if detail > 0 { 2 + std.num.min(detail, 36) } else { 0 }) + 2, cols)
+    let (caret_x, caret_y) = a.editor.cursor_coords()
+    // Lined up with the start of the word.
+    let word = ui.tokens.str_width_with(a.editor.text()[c.from..c.to].clone(), .Unicode)
+    let start = if caret_x > word + a.editor_left { caret_x - word - a.editor_left } else { 0 }
+    let x = std.num.min(left + (if start > 0 { start - 1 } else { 0 }), cols - width)
+    let line = top + (if caret_y > a.editor_top { caret_y - a.editor_top } else { 0 })
+    let y = if line + 1 + shown <= rows { line + 1 } else if line >= shown { line - shown } else { 0 }
+    v.overlay("suggestions", tui.Overlay {
+        anchor: .Absolute, offset_x: x.to_i16(), offset_y: y.to_i16(), width: .fixed(width.to_u16()), height: .fixed(shown.to_u16()),
+        background: th.overlay, backdrop: false, trap_focus: false,
+    }) { mut v =>
+        for i in first..end {
+            let on = i == a.completion_table.selected
+            v.indexed(i) { v =>
+                v.row_keyed("c", width: .Fill, height: .fixed(1), gap: 2, padding: .x(1), background: if on { th.selected } else { th.overlay }) { v =>
+                    v.text_untrusted(c.items[i].label, width: .fixed(label.to_u16()), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.text.foreground }, bold: on)
+                    v.text_untrusted(c.items[i].detail, width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+                }
+                v.on_click(.PickSuggestion(i))
+            }
+        }
+    }
+}
+
 priv fn draw_editor(mut a: App, width: u16, height: u16, mut v: tui.View<Msg>) {
     let on = a.pane is .Editor && !a.past_open && a.export_name is .None
     let inner = if width > 4 { width - 4 } else { 1 }
-    a.editor.sync_scroll_with(inner, if height > 2 { height - 2 } else { 1 }, v.width_method)
+    let lines = if height > 2 { height - 2 } else { 1 }
+    a.editor.sync_scroll_with(inner, lines, v.width_method)
+    follow_caret(mut a, inner.to_u64(), lines.to_u64())
     // Only the active pane may hold the toolkit's focus, which is what shows the caret.
     tui.text_input_themed(mut v, "editor", mut a.editor, "SELECT …   (F5 or Ctrl-R runs it)", tui.TextInputOptions {
         width: .Fill, height: .fixed(height), border: .Rounded, padding: .x(PAD), disabled: !on,
@@ -287,6 +346,9 @@ priv fn hints(a: App) -> Vec<tui.kit.KeyHint> {
     if a.past_open {
         return [tui.kit.KeyHint { key: "type", label: "to search" }, tui.kit.KeyHint { key: "↑↓", label: "move" }, tui.kit.KeyHint { key: "enter", label: "use" }, tui.kit.KeyHint { key: "esc", label: "back" }]
     }
+    if a.pane is .Editor && a.completion is .Some(_) {
+        return [tui.kit.KeyHint { key: "tab", label: "complete" }, tui.kit.KeyHint { key: "↓↑", label: "choose" }, tui.kit.KeyHint { key: "esc", label: "close" }]
+    }
     match a.pane {
         .Tables => [
             tui.kit.KeyHint { key: "enter", label: "rows" }, tui.kit.KeyHint { key: "d", label: "columns" },
@@ -295,7 +357,7 @@ priv fn hints(a: App) -> Vec<tui.kit.KeyHint> {
         ],
         .Editor => [
             tui.kit.KeyHint { key: "F5/^R", label: "run" }, tui.kit.KeyHint { key: "^C", label: "cancel" },
-            tui.kit.KeyHint { key: "F2", label: "history" }, tui.kit.KeyHint { key: "^P/^N", label: "older/newer" }, tui.kit.KeyHint { key: "^Z", label: "undo" }, tui.kit.KeyHint { key: "tab", label: "next pane" },
+            tui.kit.KeyHint { key: "^space", label: "suggest" }, tui.kit.KeyHint { key: "F2", label: "history" }, tui.kit.KeyHint { key: "^P/^N", label: "older/newer" }, tui.kit.KeyHint { key: "^Z", label: "undo" }, tui.kit.KeyHint { key: "tab", label: "next pane" },
             tui.kit.KeyHint { key: "^Q", label: "quit" },
         ],
         .Results => if a.record { [
@@ -346,5 +408,9 @@ pub fn draw(mut a: App, mut v: tui.View<Msg>) {
         }
         draw_status(a, status.to_u16(), mut v)
         tui.kit.key_hints(mut v, "hints", fitting(hints(a), cols.to_u64()))
+    }
+    if a.pane is .Editor && !a.past_open && a.export_name is .None {
+        // Past the header and the editor's border and padding.
+        draw_suggestions(mut a, (cols - width).to_u64() + 2, 2, mut v)
     }
 }

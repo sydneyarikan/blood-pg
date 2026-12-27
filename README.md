@@ -21,7 +21,7 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 |---|---|
 | Anywhere | `Tab`/`Shift-Tab` next/previous pane, `F2` search the history, `Ctrl-C` cancel the query, `Ctrl-Q` quit |
 | Tables | `Enter` show rows or fold a schema, `d` columns, `/` filter, `r` reload |
-| Editor | `F5` or `Ctrl-R` run everything in it, `Ctrl-P`/`Ctrl-N` older/newer query, `Ctrl-Z` undo |
+| Editor | `F5` or `Ctrl-R` run everything in it, `Tab` accept a suggestion, `Ctrl-Space` ask for suggestions, `Ctrl-P`/`Ctrl-N` older/newer query, `Ctrl-Z` undo |
 | Results | arrows move, `Enter` the whole row, `Esc` back, `x` export to CSV |
 
 ## How it works
@@ -29,9 +29,18 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 - `sql.blood` decides whether a text is a single query that can be paged.
 - `db.blood` runs jobs on a background task and sends the outcome to the screen.
 - `saved.blood` stores connections, and `picker.blood` is the list and its form.
+- `catalog.blood` reads what the database contains, and `completion.blood` decides what to suggest.
 - `history.blood` keeps past queries, and `csv.blood` writes CSV.
 - `app.blood` holds the state and reacts to keys. It never touches the network, so tests need no server.
 - `view.blood` draws, and `main.blood` connects the parts.
+
+## Completion
+
+Suggestions appear while you type. They know the schemas, tables, views, columns, functions, types, indexes, sequences and roles of the database, and the keywords of its PostgreSQL version. What is offered depends on the place: tables after `FROM`, the columns of `customers` after `c.` in `FROM customers c`, types after `::`. Names are quoted when they need to be.
+
+The names are read when you connect, after you create, alter or drop something here, and when you press `r` in the table list. Press `r` after changes made by another program.
+
+It reads the words around the caret rather than parsing SQL, so in nested queries it may also offer columns from an outer or inner query. The columns of subqueries and `WITH` queries are not known.
 
 ## Good to know
 

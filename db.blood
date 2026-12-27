@@ -46,6 +46,9 @@ pub enum TxState { None, Open, Broken }
 pub enum Msg {
     Connected { pid: u32, version: str }
     Tables(Vec<Relation>)
+    /// All that completion can offer, or why it could not be read.
+    Known(Catalog)
+    Unknown(str)
     Result(ResultSet)
     Page { rows: Vec<Vec<Option<str>>>, more: bool }
     /// The result is in the file `path`, `rows` rows in all.
@@ -66,6 +69,7 @@ pub enum Msg {
     PickRow(u64)
     PickEditor
     PickPast(u64)
+    PickSuggestion(u64)
 }
 
 /// A cursor left open because its result has more rows.
@@ -209,6 +213,14 @@ priv fn list_tables(mut c: pg.Conn) -> Vec<Relation> needs { std.sys.Net, std.sy
     out
 }
 
+priv fn read_catalog(mut c: pg.Conn) -> Msg needs { std.sys.Net, std.sys.Poll } {
+    try {
+        let results: Vec<Vec<Vec<Option<str>>>> = []
+        for result in c.simple_query(CATALOG_SQL)? { results.push(to_rows(result.rows)) }
+        .Known(build_catalog(results))
+    } catch { e => Msg.Unknown(explain(e, "", std.u64.MAX)) }
+}
+
 /// The user stopped an export.
 @derive(Copy)
 priv struct Stopped {}
@@ -350,7 +362,13 @@ pub fn serve(config: pg.Config, jobs: std.sync.Channel<Job>, stop: std.sync.Atom
             if conn.is_closed() {
                 if outcome is .Failed(why) { outcome = .Failed("$why\nThe connection was lost. The next query opens a new one.") }
             }
+            // The table list shows first, because reading everything else takes a little longer.
+            let listed = outcome is .Tables(_)
             let _ = news.send(move outcome)
+            if listed {
+                let _ = waker.wake()
+                let _ = news.send(read_catalog(mut conn))
+            }
             let _ = news.send(.Idle(tx_state(conn, cursor)))
             let _ = waker.wake()
         }

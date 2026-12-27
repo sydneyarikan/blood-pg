@@ -1,0 +1,107 @@
+/// Everything a database contains that can be named in a query, for completion.
+namespace blood_pg
+
+@derive(Copy, Eq, Show)
+pub enum ObjectKind { Relation, Index, Sequence, Function, Type, Schema, Role }
+
+pub struct Field {
+    pub name: str
+    pub lower: str
+    pub kind: str
+}
+
+pub struct Object {
+    pub kind: ObjectKind
+    pub schema: str
+    pub name: str
+    pub lower: str
+    /// What to show beside it, such as `table` or the type a function returns.
+    pub detail: str
+    /// Whether the name works without its schema in front.
+    pub visible: bool
+    /// Whether it belongs to PostgreSQL itself.
+    pub system: bool
+    pub fields: Vec<Field> = []
+}
+
+pub struct Catalog {
+    pub objects: Vec<Object> = []
+    /// Every keyword of this server, and those that must be quoted to be used as a name.
+    pub keywords: Vec<str> = []
+    pub reserved: Set<str> = Set.new()
+}
+
+pub fn Field.new(name: str, kind: str) -> Field { Field { name: name.clone(), lower: name.lower(), kind: kind.clone() } }
+
+pub fn Object.new(kind: ObjectKind, schema: str, name: str, detail: str, visible: bool) -> Object {
+    Object {
+        kind, schema: schema.clone(), name: name.clone(), lower: name.lower(), detail: detail.clone(), visible,
+        system: schema == "pg_catalog" || schema == "information_schema",
+    }
+}
+
+/// Objects, then the columns of tables and views, then keywords. Functions that only PostgreSQL
+/// itself can call are left out: they take or return `internal`.
+pub const CATALOG_SQL: str = r#"
+SELECT c.oid::text, CASE c.relkind WHEN 'i' THEN 'i' WHEN 'I' THEN 'i' WHEN 'S' THEN 'S' ELSE 'r' END, n.nspname, c.relname,
+  CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table' WHEN 'S' THEN 'sequence' WHEN 'i' THEN 'index' WHEN 'I' THEN 'index' ELSE 'table' END,
+  pg_catalog.pg_table_is_visible(c.oid)
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','v','m','p','f','S','i','I') AND n.nspname !~ '^pg_(toast|temp)' AND NOT (c.relkind IN ('i','I') AND n.nspname = 'pg_catalog')
+UNION ALL
+SELECT min(p.oid::int8)::text, 'f', n.nspname, p.proname, min(pg_catalog.format_type(p.prorettype, NULL)), bool_or(pg_catalog.pg_function_is_visible(p.oid))
+FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+WHERE p.prorettype <> 'pg_catalog.internal'::pg_catalog.regtype AND NOT 'pg_catalog.internal'::pg_catalog.regtype = ANY (p.proargtypes::pg_catalog.oid[])
+  AND n.nspname !~ '^pg_(toast|temp)' AND NOT (n.nspname = 'pg_catalog' AND p.prorettype IN ('pg_catalog.trigger'::pg_catalog.regtype, 'pg_catalog.cstring'::pg_catalog.regtype))
+GROUP BY n.nspname, p.proname
+UNION ALL
+SELECT t.oid::text, 't', n.nspname, t.typname, CASE t.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain' WHEN 'r' THEN 'range' WHEN 'c' THEN 'composite type' ELSE 'type' END, pg_catalog.pg_type_is_visible(t.oid)
+FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
+WHERE t.typtype <> 'p' AND t.typcategory <> 'A' AND (t.typrelid = 0 OR c.relkind = 'c') AND n.nspname !~ '^pg_(toast|temp)'
+UNION ALL
+SELECT oid::text, 's', nspname, nspname, 'schema', true FROM pg_catalog.pg_namespace WHERE nspname !~ '^pg_(toast|temp)'
+UNION ALL
+SELECT oid::text, 'R', '', rolname, 'role', true FROM pg_catalog.pg_roles;
+SELECT a.attrelid::text, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod)
+FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r','v','m','p','f') AND n.nspname !~ '^pg_(toast|temp)'
+ORDER BY a.attrelid, a.attnum;
+SELECT word, catcode <> 'U' FROM pg_catalog.pg_get_keywords()"#
+
+/// Builds the catalog from the three results of [[CATALOG_SQL]].
+pub fn build_catalog(results: Vec<Vec<Vec<Option<str>>>>) -> Catalog {
+    let out = Catalog {}
+    if results.len() != 3 { return out }
+    let by_oid: Map<str, u64> = Map.new()
+    for row in results[0] {
+        if row.len() != 6 { continue }
+        let code = row[1].clone() ?? ""
+        let kind: ObjectKind = if code == "r" { .Relation } else if code == "i" { .Index } else if code == "S" { .Sequence }
+            else if code == "f" { .Function } else if code == "t" { .Type } else if code == "s" { .Schema } else { .Role }
+        if kind is .Relation { by_oid.insert(row[0].clone() ?? "", out.objects.len()) }
+        out.objects.push(Object.new(kind, row[2].clone() ?? "", row[3].clone() ?? "", row[4].clone() ?? "", row[5] == .Some("t")))
+    }
+    for row in results[1] {
+        if row.len() != 3 { continue }
+        if by_oid.lookup(row[0].clone() ?? "") is .Some(i) {
+            out.objects[i].fields.push(Field.new(row[1].clone() ?? "", row[2].clone() ?? ""))
+        }
+    }
+    for row in results[2] {
+        if row.len() != 2 { continue }
+        let word = row[0].clone() ?? ""
+        if row[1] == .Some("t") { let _ = out.reserved.insert(word.clone()) }
+        out.keywords.push(word)
+    }
+    out
+}
+
+/// `name` as it has to be written in a query: quoted only when it must be.
+pub fn Catalog.written(c: Catalog, name: str) -> str {
+    let plain = !name.is_empty() && !(name.byte(0) >= '0' && name.byte(0) <= '9') && name.byte(0) != '$'
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '$') { plain = false }
+    }
+    if plain && !c.reserved.contains(name) { name.clone() } else { quoted(name) }
+}

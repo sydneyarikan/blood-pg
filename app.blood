@@ -78,6 +78,14 @@ pub struct App {
     /// Asking whether to replace the file that is already there.
     pub export_replace: bool = false
     pub exporting: bool = false
+    pub catalog: Catalog = Catalog {}
+    /// The suggestions on screen, and whether the user has moved into them.
+    pub completion: Option<Completion> = .None
+    pub completion_table: tui.kit.TableState = tui.kit.TableState {}
+    pub completion_used: bool = false
+    /// How far the editor is scrolled, worked out the way the toolkit does.
+    pub editor_left: u64 = 0
+    pub editor_top: u64 = 0
     pub now_ns: u64 = 0
     pub side_rows: u64 = 1
     pub grid_rows: u64 = 1
@@ -306,6 +314,8 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
             a.relations = move relations
             refresh_side(mut a)
         },
+        .Known(catalog) => a.catalog = move catalog,
+        .Unknown(why) => say(mut a, "Completion has no database names: $why", true),
         .Result(result) => {
             let ResultSet { title, columns, rows, more, tag, took_ns } = move result
             a.stale = changes_tables(tag)
@@ -378,7 +388,11 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
             a.grid.table.select(row, a.grid.rows.len(), a.grid_rows)
             if again { a.record = true }
         },
-        .PickEditor => a.pane = .Editor,
+        .PickEditor => {
+            a.pane = .Editor
+            a.completion = .None
+        },
+        .PickSuggestion(row) => accept(mut a, row),
         .PickPast(row) => take_past(mut a, row),
     }
     .Redraw
@@ -505,9 +519,55 @@ priv fn record_key(mut a: App, ev: terminal.Event) -> tui.Action {
     .Redraw
 }
 
+/// Suggestions shown at once.
+pub const SUGGESTIONS: u64 = 8
+
+/// Looks up suggestions for the word at the caret.
+priv fn suggest(mut a: App, asked: bool) {
+    a.completion = complete(a.catalog, a.editor.text(), a.editor.caret(), asked)
+    a.completion_table = tui.kit.TableState {}
+    a.completion_used = false
+}
+
+priv fn accept(mut a: App, row: u64) {
+    let .Some(c) = a.completion.clone() else { return }
+    a.completion = .None
+    if row >= c.items.len() { return }
+    let _ = a.editor.replace_range(c.from, c.to, c.items[row].insert)
+    // After a schema comes what is in it.
+    if c.items[row].insert.ends_with(".") { suggest(mut a, false) }
+}
+
+/// Handles the keys that belong to the open suggestions, and says whether it did.
+priv fn suggestion_key(mut a: App, ev: terminal.Event) -> bool {
+    let .Some(c) = a.completion.clone() else { return false }
+    let n = c.items.len()
+    let row = a.completion_table.selected
+    if hit(ev, terminal.KEY_TAB) || (hit(ev, terminal.KEY_ENTER) && a.completion_used) {
+        accept(mut a, row)
+    } else if hit(ev, terminal.KEY_ESCAPE) {
+        a.completion = .None
+    } else if hit(ev, terminal.KEY_DOWN) {
+        // The first press only enters the list, whose first line is already marked.
+        if a.completion_used { a.completion_table.select(if row + 1 < n { row + 1 } else { 0 }, n, SUGGESTIONS) }
+        a.completion_used = true
+    } else if hit(ev, terminal.KEY_UP) && a.completion_used {
+        a.completion_table.select(if row > 0 { row - 1 } else { n - 1 }, n, SUGGESTIONS)
+    } else {
+        return false
+    }
+    true
+}
+
 priv fn editor_key(mut a: App, ev: terminal.Event) -> tui.Action {
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
+    if hit(ev, ' ', terminal.MOD_CTRL) || hit(ev, '@', terminal.MOD_CTRL) {
+        suggest(mut a, true)
+        return .Redraw
+    }
+    let was_open = a.completion is .Some(_)
+    a.completion = .None
     if hit(ev, 'p', terminal.MOD_CTRL) {
         recall(mut a, true)
     } else if hit(ev, 'n', terminal.MOD_CTRL) {
@@ -517,6 +577,9 @@ priv fn editor_key(mut a: App, ev: terminal.Event) -> tui.Action {
         let _ = a.editor.insert("\n")
     } else {
         let _ = a.editor.handle_key(tui.KeyEvent { code, mods, kind })
+        // Typing opens the suggestions; deleting only narrows or widens the ones already open.
+        let typed = is_text(code) && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
+        if typed || (was_open && code == terminal.KEY_BACKSPACE) { suggest(mut a, false) }
     }
     .Redraw
 }
@@ -548,6 +611,7 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
                 return .Redraw
             }
             if !(a.pane is .Editor) || a.past_open { return .None }
+            a.completion = .None
             let _ = a.editor.paste(text)
             return .Redraw
         },
@@ -568,11 +632,13 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
     if a.past_open { return past_key(mut a, ev) }
     if hit(ev, terminal.KEY_F1 + 1) {
         a.past_open = true
+        a.completion = .None
         a.past_filter = ""
         a.past_table = tui.kit.TableState {}
         return .Redraw
     }
     if hit(ev, 'r', terminal.MOD_CTRL) || hit(ev, terminal.KEY_F1 + 4) {
+        a.completion = .None
         let sql = a.editor.text()
         if !sql.trim().is_empty() {
             let free = !a.busy && !a.cancelling
@@ -582,6 +648,7 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
         return .Redraw
     }
     if a.filtering { return filter_key(mut a, ev) }
+    if a.pane is .Editor && suggestion_key(mut a, ev) { return .Redraw }
     if hit(ev, terminal.KEY_TAB) {
         a.pane = match a.pane { .Tables => .Editor, .Editor => .Results, .Results => .Tables }
         return .Redraw

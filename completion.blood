@@ -1,0 +1,371 @@
+/// Works out what can come next at a place in a query. It reads the words around the caret rather
+/// than parsing SQL, because a query is rarely valid while it is being written.
+namespace blood_pg
+
+pub struct Suggestion {
+    pub label: str
+    pub detail: str
+    /// What replaces the word being typed.
+    pub insert: str
+    priv score: u64
+}
+
+pub struct Completion {
+    /// Where the word being typed starts.
+    pub from: u64
+    pub to: u64
+    pub items: Vec<Suggestion>
+}
+
+@derive(Copy, Eq)
+priv enum TokenKind { Word, Quoted, Mark, Value }
+
+priv struct Token {
+    kind: TokenKind
+    /// Lowercase for words, without quotes for quoted names.
+    text: str
+    start: u64
+}
+
+/// A table the query uses. `name` is empty for a subquery.
+priv struct Source { schema: str, name: str, alias: str }
+
+@derive(Copy, Eq)
+priv enum Expect { Value, Keyword, Object(ObjectKind) }
+
+/// Shown before other keywords, the likeliest first.
+priv const COMMON: [str; 62] = [
+    "select", "from", "where", "join", "left", "inner", "on", "group", "order", "by", "having", "limit", "offset", "and", "or", "not",
+    "null", "is", "in", "exists", "between", "like", "ilike", "as", "distinct", "union", "all", "case", "when", "then", "else", "end",
+    "insert", "into", "values", "update", "set", "delete", "returning", "with", "create", "table", "alter", "drop", "index", "view",
+    "begin", "commit", "rollback", "explain", "analyze", "asc", "desc", "true", "false", "using", "cross", "right", "full", "outer", "cast", "over",
+]
+
+/// Whether the quote or comment that starts at `start` is still open at the end of `sql`: then one
+/// more character would belong to it too.
+priv fn still_open(sql: str, start: u64, escapes: bool) -> bool {
+    let longer = "${sql}x"
+    piece_end(longer, start, escapes) > sql.len()
+}
+
+/// Past the comment, string, quoted name or `$$` text at `at`, or `at` when there is none.
+priv fn piece_end(sql: str, at: u64, escapes: bool) -> u64 {
+    let b = sql.byte(at)
+    if b == '\'' || b == '"' { return quote_end(sql, at, escapes) }
+    if b == '$' {
+        let end = dollar_end(sql, at)
+        return if end == at + 1 { at } else { end }
+    }
+    comment_end(sql, at)
+}
+
+/// The words of `sql`, and the start of a string or comment that is still open at its end.
+priv fn read_tokens(sql: str) -> (Vec<Token>, Option<u64>) {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if is_space(b) {
+            i += 1
+        } else if is_word_byte(b) && b != '$' {
+            let start = i
+            while i < sql.len() && is_word_byte(sql.byte(i)) { i += 1 }
+            let kind: TokenKind = if is_word_start(b) { .Word } else { .Value }
+            out.push(Token { kind, text: sql[start..i].clone().lower(), start })
+        } else {
+            let start = i
+            let escapes = b == '\'' && start > 0 && sql.byte(start - 1) == 'e' && !out.is_empty() && out[out.len() - 1].text == "e"
+            let end = piece_end(sql, start, escapes)
+            if end > start {
+                if end == sql.len() && still_open(sql, start, escapes) { return (out, .Some(start)) }
+                if b == '"' {
+                    out.push(Token { kind: .Quoted, text: sql[start + 1..end - 1].clone().replace("\"\"", "\""), start })
+                } else if b == '\'' || b == '$' {
+                    out.push(Token { kind: .Value, text: "", start })
+                }
+                i = end
+            } else {
+                out.push(Token { kind: .Mark, text: sql[i..i + 1].clone(), start })
+                i += 1
+            }
+        }
+    }
+    (out, .None)
+}
+
+priv fn is_name(t: Token) -> bool { t.kind is .Word | .Quoted }
+
+priv fn is_mark(tokens: Vec<Token>, at: u64, mark: str) -> bool { at < tokens.len() && tokens[at].kind is .Mark && tokens[at].text == mark }
+
+priv fn is_word(tokens: Vec<Token>, at: u64, word: str) -> bool { at < tokens.len() && tokens[at].kind is .Word && tokens[at].text == word }
+
+/// The words that can follow a table's name, and so are not its alias.
+priv fn ends_source(word: str) -> bool {
+    for stop in ["set", "where", "on", "join", "left", "right", "inner", "full", "cross", "natural", "using", "group", "order", "limit", "values",
+        "select", "returning", "having", "union", "except", "intersect", "window", "offset", "fetch", "for", "default", "tablesample", "when"] {
+        if word == stop { return true }
+    }
+    false
+}
+
+/// The tables a statement uses, wherever they are named, and the names its `WITH` defines.
+priv fn find_sources(t: Vec<Token>) -> (Vec<Source>, Vec<str>) {
+    let sources: Vec<Source> = []
+    let defined: Vec<str> = []
+    let n = t.len()
+    for i in 0..n {
+        // `name AS (` and `name AS MATERIALIZED (`.
+        if i > 0 && is_word(t, i, "as") && is_name(t[i - 1]) && is_word(t, 0, "with") {
+            let open = i + 1
+            while is_word(t, open, "not") || is_word(t, open, "materialized") { open += 1 }
+            if is_mark(t, open, "(") { defined.push(t[i - 1].text.clone()) }
+        }
+        let list = is_word(t, i, "from")
+        if !list && !is_word(t, i, "join") && !is_word(t, i, "update") && !is_word(t, i, "into") { continue }
+        let j = i + 1
+        while j < n {
+            while is_word(t, j, "only") || is_word(t, j, "lateral") { j += 1 }
+            let source = Source { schema: "", name: "", alias: "" }
+            if is_mark(t, j, "(") {
+                // A subquery: skip it, but keep its alias. What is inside is found on its own.
+                let depth: u64 = 0
+                while j < n {
+                    if is_mark(t, j, "(") { depth += 1 }
+                    if is_mark(t, j, ")") { depth -= 1 }
+                    j += 1
+                    if depth == 0 { break }
+                }
+            } else if j < n && is_name(t[j]) {
+                source.name = t[j].text.clone()
+                j += 1
+                while is_mark(t, j, ".") && j + 1 < n && is_name(t[j + 1]) {
+                    source.schema = source.name.clone()
+                    source.name = t[j + 1].text.clone()
+                    j += 2
+                }
+            } else {
+                break
+            }
+            if is_word(t, j, "as") { j += 1 }
+            if j < n && is_name(t[j]) && !(t[j].kind is .Word && ends_source(t[j].text)) {
+                source.alias = t[j].text.clone()
+                j += 1
+            }
+            sources.push(move source)
+            if !list || !is_mark(t, j, ",") { break }
+            j += 1
+        }
+    }
+    (sources, defined)
+}
+
+/// What belongs after the first `k` words.
+priv fn expected(cat: Catalog, t: Vec<Token>, k: u64) -> Expect {
+    if k == 0 { return .Keyword }
+    let last = t[k - 1]
+    if last.kind is .Quoted | .Value { return .Keyword }
+    if last.kind is .Mark {
+        if last.text == ":" && k > 1 && is_mark(t, k - 2, ":") { return .Object(.Type) }
+        if last.text == ")" { return .Keyword }
+        if last.text != "," { return .Value }
+        // The comma may separate tables. Look back for the clause it is in.
+        let depth: u64 = 0
+        for back in 2..k + 1 {
+            let at = k - back
+            if is_mark(t, at, ")") {
+                depth += 1
+            } else if is_mark(t, at, "(") {
+                if depth == 0 { return .Value }
+                depth -= 1
+            } else if depth == 0 && t[at].kind is .Word {
+                if t[at].text == "from" { return .Object(.Relation) }
+                for clause in ["select", "where", "by", "set", "on", "having", "returning", "values", "using"] {
+                    if t[at].text == clause { return .Value }
+                }
+            }
+        }
+        return .Value
+    }
+    for word in ["from", "join", "update", "into", "table", "truncate", "view", "only"] { if last.text == word { return .Object(.Relation) } }
+    if last.text == "index" { return .Object(.Index) }
+    if last.text == "sequence" { return .Object(.Sequence) }
+    if last.text == "schema" { return .Object(.Schema) }
+    if last.text == "type" { return .Object(.Type) }
+    if last.text == "function" || last.text == "procedure" || last.text == "call" { return .Object(.Function) }
+    if last.text == "role" || last.text == "user" || (last.text == "to" && k > 1 && is_word(t, k - 2, "owner")) { return .Object(.Role) }
+    // After a name of the user's own, only a keyword makes sense.
+    if cat.keywords.contains(last.text) { .Value } else { .Keyword }
+}
+
+/// How well `lower` matches what was typed, less being better, or `None`.
+priv fn quality(lower: str, typed: str) -> Option<u64> {
+    if lower == typed { return .Some(0) }
+    if lower.starts_with(typed) { return .Some(1) }
+    if typed.len() < 2 { return .None }
+    if lower.contains("_$typed") { .Some(2) } else if lower.contains(typed) { .Some(3) } else { .None }
+}
+
+priv struct Finder { typed: str, items: Vec<Suggestion>, seen: Set<str> }
+
+/// Adds a suggestion if it matches. `tier` says how likely its kind is here, less being likelier.
+priv fn offer(mut f: Finder, lower: str, tier: u64, label: str, detail: str, insert: str) {
+    let .Some(q) = quality(lower, f.typed) else { return }
+    if !f.seen.insert("$label\n$insert") { return }
+    f.items.push(Suggestion { label: label.clone(), detail: detail.clone(), insert: insert.clone(), score: (q * 10 + tier) * 100 })
+}
+
+priv fn offer_fields(mut f: Finder, cat: Catalog, o: Object, tier: u64, owner: str) {
+    for field in o.fields {
+        let detail = if owner.is_empty() { field.kind.clone() } else { "${field.kind} · $owner" }
+        offer(mut f, field.lower, tier, field.name, detail, cat.written(field.name))
+    }
+}
+
+/// Adds an object by its name, with its schema when it is needed and not already typed.
+priv fn offer_object(mut f: Finder, cat: Catalog, o: Object, tier: u64, qualified: bool) {
+    let name = cat.written(o.name)
+    let bare = o.visible || qualified || o.kind is .Role
+    let label = if bare { o.name.clone() } else { "${o.schema}.${o.name}" }
+    let insert = if o.kind is .Schema { "$name." } else if bare { name } else { "${cat.written(o.schema)}.$name" }
+    if o.kind is .Function { insert.push("(") }
+    let detail = if o.kind is .Function { "→ ${o.detail}" } else { o.detail.clone() }
+    offer(mut f, o.lower, tier + (if o.system { 3 } else { 0 }), label, detail, insert)
+}
+
+priv fn matches_source(o: Object, s: Source) -> bool {
+    o.kind is .Relation && (o.name == s.name || o.lower == s.name) && (if s.schema.is_empty() { o.visible } else { o.schema == s.schema })
+}
+
+priv fn offer_keywords(mut f: Finder, cat: Catalog, upper: bool) {
+    // Matching inside a keyword would only be noise.
+    if f.typed.is_empty() { return }
+    for i in 0..COMMON.len() {
+        let word = COMMON[i]
+        if !word.starts_with(f.typed) { continue }
+        let count = f.items.len()
+        offer(mut f, word, 1, word, "", if upper { word.upper() } else { word.clone() })
+        // Earlier in the list is likelier.
+        if f.items.len() > count { f.items[count].score += i }
+    }
+    for word in cat.keywords {
+        if word.starts_with(f.typed) { offer(mut f, word, 7, word, "", if upper { word.upper() } else { word.clone() }) }
+    }
+}
+
+priv const MOST: u64 = 100
+
+/// What can be written at byte `caret` of `text`. Without `asked`, it stays silent until there is
+/// a word to go on.
+pub fn complete(cat: Catalog, text: str, caret: u64, asked: bool) -> Option<Completion> {
+    if caret > text.len() || !text.is_char_boundary(caret) { return .None }
+    // In the middle of a word, completing would split it.
+    if caret < text.len() && is_word_byte(text.byte(caret)) { return .None }
+    let head = text[..caret].clone()
+    let (before, open) = read_tokens(head)
+    let from = caret
+    let typed: str = ""
+    let upper = false
+    if open is .Some(start) {
+        if head.byte(start) != '"' { return .None }
+        from = start
+        typed = head[start + 1..].clone().lower()
+    } else if !before.is_empty() {
+        let last = before[before.len() - 1].clone()
+        if last.kind is .Word && last.start + last.text.len() == caret {
+            from = last.start
+            typed = last.text.clone()
+            upper = head.byte(from) >= 'A' && head.byte(from) <= 'Z'
+            let _ = try before.pop()
+        } else if last.kind is .Value && last.start < caret && !is_space(head.byte(caret - 1)) {
+            // Right after a number or a string.
+            return .None
+        }
+    }
+    // Only the statement the caret is in counts.
+    for back in 1..before.len() + 1 {
+        let at = before.len() - back
+        if is_mark(before, at, ";") {
+            before = before.slice(at + 1, before.len())
+            break
+        }
+    }
+    let k = before.len()
+    let qualifiers: Vec<str> = []
+    while k > 1 && is_mark(before, k - 1, ".") && is_name(before[k - 2]) {
+        qualifiers.push(before[k - 2].text.clone())
+        k -= 2
+    }
+    let qualified = !qualifiers.is_empty()
+    if typed.is_empty() && !qualified && !asked && open is .None { return .None }
+    // A dot after something that is no name, as in `1.`.
+    if !qualified && is_mark(before, before.len() - std.num.min(before.len(), 1), ".") { return .None }
+
+    let all = before.slice(0, k)
+    let (after, _) = read_tokens(text[caret..].clone())
+    for i in 0..after.len() {
+        if is_mark(after, i, ";") { break }
+        // Keeps the word being typed from joining what comes after it into a table and alias.
+        if i == 0 { all.push(Token { kind: .Mark, text: "", start: 0 }) }
+        all.push(after[i].clone())
+    }
+    let (sources, defined) = find_sources(all)
+    let expect = expected(cat, before, k)
+    let f = Finder { typed, items: [], seen: Set.new() }
+
+    if qualified {
+        let owner = qualifiers[0]
+        for s in sources {
+            let called = if s.alias.is_empty() { s.name.clone() } else { s.alias.clone() }
+            if called != owner || expect is .Object(_) { continue }
+            for o in cat.objects { if matches_source(o, s) { offer_fields(mut f, cat, o, 0, "") } }
+        }
+        for o in cat.objects {
+            if o.schema != owner || o.kind is .Schema | .Role { continue }
+            if expect is .Object(kind) { if o.kind != kind { continue } }
+            if o.kind is .Index && !(expect is .Object(_)) { continue }
+            offer_object(mut f, cat, o, 1, true)
+        }
+        // `schema.table.column`, or a table that the query does not name yet.
+        for o in cat.objects {
+            if !(o.kind is .Relation) || (o.name != owner && o.lower != owner) || expect is .Object(_) { continue }
+            if if qualifiers.len() > 1 { o.schema == qualifiers[1] } else { o.visible && f.items.is_empty() } { offer_fields(mut f, cat, o, 0, "") }
+        }
+    } else {
+        match expect {
+            .Object(kind) => {
+                if kind is .Relation { for name in defined { offer(mut f, name.lower(), 0, name, "from WITH", cat.written(name)) } }
+                for o in cat.objects {
+                    if o.kind == kind { offer_object(mut f, cat, o, 1, false) }
+                    else if o.kind is .Schema && !(kind is .Role) { offer_object(mut f, cat, o, 2, false) }
+                }
+                // Such as `FROM ONLY` and `DROP TABLE IF EXISTS`.
+                if open is .None { offer_keywords(mut f, cat, upper) }
+            },
+            .Keyword => if open is .None { offer_keywords(mut f, cat, upper) },
+            .Value => {
+                for s in sources {
+                    if !s.alias.is_empty() { offer(mut f, s.alias.lower(), 0, s.alias, if s.name.is_empty() { "subquery" } else { "alias of ${s.name}" }, cat.written(s.alias)) }
+                    for o in cat.objects { if matches_source(o, s) { offer_fields(mut f, cat, o, 0, if sources.len() > 1 { o.name.clone() } else { "" }) } }
+                }
+                if open is .None { offer_keywords(mut f, cat, upper) }
+                for o in cat.objects {
+                    if o.kind is .Relation && !o.system && sources.is_empty() { offer_fields(mut f, cat, o, 2, o.name) }
+                    if o.kind is .Index | .Role | .Sequence { continue }
+                    if o.system && f.typed.is_empty() { continue }
+                    offer_object(mut f, cat, o, if o.kind is .Function { 3 } else { 4 }, false)
+                }
+            },
+        }
+    }
+    let items = move f.items
+    items.sort_by { x, y =>
+        match x.score.cmp(y.score) {
+            .Equal => match x.label.len().cmp(y.label.len()) { .Equal => x.label.cmp(y.label), shorter => shorter },
+            better => better,
+        }
+    }
+    if items.len() > MOST { items = items.slice(0, MOST) }
+    // Nothing left to add: the word is already complete.
+    if items.is_empty() || (items.len() == 1 && items[0].insert == text[from..caret].clone()) { return .None }
+    .Some(Completion { from, to: caret, items })
+}
