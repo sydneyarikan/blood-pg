@@ -165,3 +165,43 @@ test "suggestions fit awkward sizes" {
         assert t.rt.grid.cols == size.0.to_u64()
     }
 }
+
+/// The shop with numbers for its tables and a foreign key from orders to customers.
+priv fn linked(text: str, asked_for: bool = false) -> Vec<str> {
+    let c = shop_catalog()
+    c.objects[0].oid = 10
+    c.objects[1].oid = 20
+    for o in 0..2u64 { for f in 0..c.objects[o].fields.len() { c.objects[o].fields[f].number = f + 1 } }
+    c.links = [Link { from: 20, columns: [2], to: 10, targets: [1] }]
+    let out: Vec<str> = []
+    if complete(c, text.replace("|", ""), text.find("|") ?? 0, asked_for) is .Some(found) { for s in found.items { out.push(s.insert.clone()) } }
+    out
+}
+
+test "the columns of subqueries and WITH queries are known" {
+    assert at("select x.| from (select id, name as called, count(*), count(*) total from customers) x") == ["id", "count", "total", "called"]
+    assert at("with r as (select c.*, 1 as one from customers c) select r.| from r") == ["id", "one", "name", "\"order\"", "created_at"]
+    assert at("with r(a, b) as (select id, name from customers) select | from r", true).slice(0, 2) == ["a", "b"]
+    assert at("with recursive r as (select id, name from customers union all select r.id, 'x' from r) select r.| from r") == ["id", "name"]
+    assert at("select v.| from (values (1, 2), (3, 4)) v") == ["column1", "column2"]
+    assert at("select n.| from generate_series(1, 9) as n(i)") == ["i"]
+    assert at("with gone as (delete from orders returning id, \"Total\") select gone.| from gone") == ["id", "\"Total\""]
+    // One inside the other.
+    assert at("select y.| from (select * from (select id as deep from orders) x) y") == ["deep"]
+}
+
+test "tables are seen only where they can be used" {
+    assert at("select o.| from (select * from orders o) x").is_empty()
+    assert at("select * from customers c where exists (select 1 from orders o where o.customer_id = c.|)").contains("created_at")
+    assert !at("select crea| from orders union select name from customers").contains("created_at")
+    // The nearer of two tables with the same alias counts.
+    assert at("select * from customers t where id in (select t.| from orders t)") == ["id", "\"Total\"", "customer_id"]
+}
+
+test "ON offers the foreign key, and JOIN the tables that have one" {
+    assert linked("select * from customers c join orders o on |") == ["o.customer_id = c.id"]
+    assert linked("select * from orders join customers c on |") == ["c.id = orders.customer_id"]
+    assert linked("select * from customers c join orders o on o|")[0] == "o.customer_id = c.id"
+    assert linked("select * from customers c join customers d on |").is_empty()
+    assert linked("select * from customers join |", true)[0] == "orders"
+}

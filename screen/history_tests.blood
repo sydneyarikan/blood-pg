@@ -18,8 +18,8 @@ test "CSV quotes only what needs it, and keeps NULL apart from empty" {
 }
 
 test "suggested file names have no awkward characters" {
-    assert csv_name("public.customers") == "public.customers.csv"
-    assert csv_name("sales.Odd \"/Name") == "sales.Odd---Name.csv"
+    assert file_name("public.customers", .Csv) == "public.customers.csv"
+    assert file_name("sales.Odd \"/Name", .Csv) == "sales.Odd---Name.csv"
 }
 
 test "history is kept per database, once each, without passwords" {
@@ -100,7 +100,7 @@ test "exporting asks for a name, and again before replacing a file" {
     let _ = press(mut a, 'y')
     assert a.jobs.len() == 2
     if a.jobs[1] is .Export { replace, rows, .. } { assert replace && rows.len() == 3 } else { assert false }
-    let _ = update(mut a, .Exported { path: "/x.csv", rows: 900 })
+    let _ = update(mut a, .Exported { path: "/x.csv", rows: 900, shortened: 0 })
     let _ = update(mut a, .Idle(.None))
     assert screen(mut a, 100, 30).contains("row 1/3 of 900")
 }

@@ -1,0 +1,59 @@
+/// Tests for files made from results.
+namespace blood_pg
+
+priv fn export_columns() -> Vec<Column> {
+    [Column { name: "id", numeric: true, type_oid: pg.INT8 }, Column { name: "a|b", numeric: false, type_oid: pg.TEXT }, Column { name: "id", numeric: false, type_oid: pg.DATE }]
+}
+
+priv fn export_rows() -> Vec<Vec<Option<str>>> { [[.Some("7"), .Some("x|y\nz"), .Some("2024-02-29")], [.None, .Some(""), .None]] }
+
+/// The text of a file with these rows. For Excel, only the sheet and not the packed file.
+priv fn exported(kind: FileKind, rows: Vec<Vec<Option<str>>>) -> str {
+    let e = Exporter.new(kind, export_columns())
+    let out = std.bytes.Bytes.new()
+    e.begin(rows, mut out)
+    for row in rows { e.add(row, mut out) }
+    if !(kind is .Excel) { e.finish(mut out) }
+    out.to_str() ?? "not a text"
+}
+
+test "the name decides the kind of file, and Tab changes it" {
+    assert file_kind("a.JSON") is .Json && file_kind("a.xlsx") is .Excel && file_kind("a.md") is .Markdown && file_kind("a") is .Csv
+    assert next_kind("~/a.b.csv") == "~/a.b.json" && next_kind("a.json") == "a.xlsx" && next_kind("a.xlsx") == "a.md" && next_kind("a.md") == "a.csv" && next_kind("a") == "a.csv"
+    assert file_name("public.my table", .Excel) == "public.my-table.xlsx"
+    let a = sample()
+    let _ = update(mut a, people(3, false))
+    a.pane = .Results
+    let _ = press(mut a, 'x')
+    let _ = press(mut a, terminal.KEY_TAB)
+    assert screen(mut a, 100, 30).contains("Export to JSON file: public.customers.json")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked(a) == "public.customers.json" && a.export_kind is .Json
+}
+
+test "rows become JSON and Markdown" {
+    assert exported(.Json, export_rows()) == "[\n  {\"id\": 7, \"a|b\": \"x|y\\nz\", \"id_2\": \"2024-02-29\"},\n  {\"id\": null, \"a|b\": \"\", \"id_2\": null}\n]\n"
+    assert exported(.Json, []) == "[]\n"
+    assert exported(.Markdown, export_rows()) == "| id | a\\|b | id |\n| ---: | --- | --- |\n| 7 | x\\|y<br>z | 2024-02-29 |\n|  |  |  |\n"
+    assert exported(.Csv, export_rows()) == "id,a|b,id\n7,\"x|y\nz\",2024-02-29\n,\"\",\n"
+}
+
+test "Excel gets numbers, dates and safe texts" {
+    let sheet = exported(.Excel, export_rows())
+    assert sheet.contains("<c r=\"A2\"><v>7</v></c>") && sheet.contains("<c r=\"C2\" s=\"2\"><v>45351</v></c>")
+    // NULL is an empty cell, and an empty text is a text.
+    assert !sheet.contains("r=\"A3\"") && sheet.contains("<c r=\"B3\" t=\"inlineStr\">")
+    assert xml_text("<a & b>\u{0}\r\n") == "&lt;a &amp; b&gt;&#13;\n"
+    assert column_letters(0) == "A" && column_letters(25) == "Z" && column_letters(26) == "AA" && column_letters(701) == "ZZ" && column_letters(702) == "AAA"
+    assert fits_excel("0.00012345") && fits_excel("-123456789012345") && !fits_excel("1234567890123456") && !fits_excel("NaN")
+    let (short, cut) = cell_text("é".repeat(40_000))
+    assert cut && characters(short) == 32_767
+    // The packed file can be unpacked again.
+    if (try zip.Archive.from_bytes(pack_workbook(std.bytes.of_str("<x/>").view_of()).view_of())).ok() is .Some(book) { assert book.entries().len() == 6 } else { assert false }
+}
+
+test "dates are counted as Excel counts them" {
+    assert excel_date("1900-03-01") == .Some("61") && excel_date("2000-01-01") == .Some("36526") && excel_date("2024-12-31") == .Some("45657")
+    assert excel_date("2000-01-01 12:00:00") == .Some("36526.500000000") && excel_date("2000-01-01 00:00:00.5") == .Some("36526.000005787")
+    for odd in ["1899-12-31", "infinity", "0044-03-15 BC", "10000-01-01", "2000-01-01 12:00:00+02", ""] { assert excel_date(odd) is .None }
+}

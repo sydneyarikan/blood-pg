@@ -395,9 +395,11 @@ priv fn draw_change(mut a: App, room: u64, mut v: tui.View<Msg>) {
 
 /// Draws SQL in at most `fit` lines.
 priv fn draw_sql(sql: str, room: u64, fit: u64, mut v: tui.View<Msg>) {
-    let th = v.theme()
     let lines = wrap(sql, room)
-    for i in 0..std.num.min(lines.len(), fit) { v.text_untrusted(if i + 1 == fit && lines.len() > fit { "… and ${lines.len() - i} more lines" } else { lines[i].clone() }, width: .Fill, height: .fixed(1), foreground: th.text.foreground) }
+    let cut = lines.len() > fit && fit > 0
+    let count = lines.len()
+    draw_code(if cut { lines.slice(0, fit - 1) } else { lines }, mut v)
+    if cut { v.text("… and ${count - fit + 1} more lines", height: .fixed(1), foreground: v.theme().quiet.foreground) }
 }
 
 priv fn draw_review(a: App, e: Edit, room: u64, mut v: tui.View<Msg>) {

@@ -25,16 +25,6 @@ pub fn push_csv(mut out: std.bytes.Bytes, row: Vec<Option<str>>) {
     out.push_str("\n")
 }
 
-/// A file name to suggest for the result called `title`.
-pub fn csv_name(title: str) -> str {
-    let out: str = ""
-    for c in title.chars() {
-        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c >= 160
-        std.text.push_scalar(mut out, if plain { c } else { '-' })
-    }
-    "$out.csv"
-}
-
 /// The column names in the first line of a CSV file and the character between them, or `None`
 /// when `head` does not hold a whole line yet.
 pub fn csv_header(head: [u8]) -> Option<(Vec<str>, u8)> {

@@ -5,8 +5,8 @@
 namespace blood_pg
 
 /// All keys, for F1. A line without a second part is a heading.
-// A list of 59 pairs. When a line is added, the number has to change too, or it does not compile.
-pub const HELP: [(str, str); 59] = [
+// A list of 60 pairs. When a line is added, the number has to change too, or it does not compile.
+pub const HELP: [(str, str); 60] = [
     ("Anywhere", ""),
     ("F1", "this list"),
     ("F2", "search the queries you ran before"),
@@ -24,6 +24,7 @@ pub const HELP: [(str, str); 59] = [
     ("F4", "show the plan of the statement and where its time goes"),
     ("Tab", "accept a suggestion"),
     ("Ctrl-Space", "ask for suggestions"),
+    ("Ctrl-F", "format: lay out the SQL"),
     ("Ctrl-S", "keep the query under a name; {{word}} is a blank to fill in"),
     ("Ctrl-P, Ctrl-N", "older or newer query"),
     ("Ctrl-Z, Ctrl-Y", "undo, redo"),
@@ -49,7 +50,7 @@ pub const HELP: [(str, str); 59] = [
     ("w", "look at the collected changes, and make them all"),
     ("v", "look into a JSON value"),
     ("p", "draw a chart"),
-    ("x", "export to CSV"),
+    ("x", "export to CSV, JSON, Excel or Markdown; Tab changes which"),
     ("s, before a change runs", "collect it, to run it together with others"),
     ("In a chart", ""),
     ("Left, Right", "another column of numbers"),
@@ -206,9 +207,9 @@ priv fn draw_queries(mut a: App, mut v: tui.View<Msg>) {
         let on = i == a.panel_table.selected
         let q = a.queries[found[i]]
         v.indexed(i) { v =>
-            v.row_keyed("q", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+            v.row_keyed("q", width: .Fill, height: .fixed(1), gap: 2, clip: true, background: if on { th.selected } else { tui.Color {} }) { mut v =>
                 v.text_untrusted(q.name, width: .fixed(24), height: .fixed(1), foreground: th.accent.foreground, bold: on)
-                v.text_untrusted(one_line(q.sql), width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                draw_code([one_line(q.sql)], mut v)
             }
             v.on_click(.PickPanel(i))
         }

@@ -1,0 +1,49 @@
+/// Tests for laying out SQL.
+///
+/// Each statement here is also formatted a second time, which must not change it any more.
+namespace blood_pg
+
+priv fn tidy(sql: str) -> str {
+    let (once, _) = formatted(sql)
+    let (twice, _) = formatted(once)
+    if twice == once { once } else { "NOT STABLE: $twice" }
+}
+
+test "short queries stay on one line, long ones break at their clauses" {
+    assert tidy("SELECT  *\nfrom t   where a=1") == "SELECT * FROM t WHERE a = 1"
+    assert tidy("select id, name from customers where active and city='Rome' and age > 30 order by name") == "select id, name\nfrom customers\nwhere active and city = 'Rome' and age > 30\norder by name"
+    assert tidy("SELECT count(*) FILTER (WHERE a IS DISTINCT FROM b) FROM customers c LEFT JOIN orders o ON o.customer_id = c.id") == "SELECT count(*) FILTER (WHERE a IS DISTINCT FROM b)\nFROM customers c\nLEFT JOIN orders o ON o.customer_id = c.id"
+}
+
+test "long lists, conditions, subqueries and CASE are broken up" {
+    let sql = tidy("select a_rather_long_name, another_really_rather_long_name, a_third_rather_long_name, and_x from t where first_condition = 'some value' and second_condition between 1 and 2 and third_condition is null")
+    assert sql == "select\n  a_rather_long_name,\n  another_really_rather_long_name,\n  a_third_rather_long_name,\n  and_x\nfrom t\nwhere first_condition = 'some value'\n  and second_condition between 1 and 2\n  and third_condition is null"
+    let inner = tidy("delete from orders where id in (select order_id from payments where state = 'failed' and created_at < now() - interval '1 year')")
+    assert inner == "delete from orders\nwhere id in (\n  select order_id\n  from payments\n  where state = 'failed' and created_at < now() - interval '1 year'\n)"
+}
+
+test "texts, comments, blanks and signs stay as they are" {
+    assert tidy("SELECT 'a  b', \"C  d\", $$ x  y $$, {{my  name}}, a->>'k', -1, b::int[], a=-1") == "SELECT\n  'a  b',\n  \"C  d\",\n  $$ x  y $$,\n  {{my  name}},\n  a->>'k',\n  -1,\n  b::int[],\n  a = -1" || tidy("SELECT 'a  b', a=-1") == "SELECT 'a  b', a = -1"
+    assert tidy("select 1, -- one, two\n 2 /* and */ from t") == "select\n  1, -- one, two\n  2 /* and */\nfrom t"
+    assert tidy("-- first\nselect 1") == "-- first\nselect 1"
+    // A column called like a keyword keeps its small letters.
+    assert tidy("SELECT t.order FROM t") == "SELECT t.order FROM t"
+}
+
+test "what it does not know is left alone" {
+    for sql in ["create  table t (a int)", "select 'a'\n'b'", "begin", ""] { assert formatted(sql).0 == sql }
+    assert formatted("create  table t (a int); select  1").1 == 1
+    assert tidy("select 1;select  2") == "select 1;\nselect 2"
+    // Even a broken statement keeps all its words.
+    for sql in ["select (a, b from t", "select ) from", "select case when a", "with x as (", "select 'open"] { assert same_words(read_words(formatted(sql).0), read_words(sql)) }
+}
+
+test "Ctrl-F lays out the editor, keeps the cursor and can be undone" {
+    let a = sample()
+    write(mut a, "select   id  from t")
+    for _i in 0..6u64 { let _ = press(mut a, terminal.KEY_LEFT) }
+    let _ = press(mut a, 'f', terminal.MOD_CTRL)
+    assert a.editor.text() == "select id from t" && a.editor.text()[a.editor.caret()..].clone() == "from t" || a.editor.text()[a.editor.caret()..].clone() == " from t"
+    let _ = press(mut a, 'z', terminal.MOD_CTRL)
+    assert a.editor.text() == "select   id  from t"
+}

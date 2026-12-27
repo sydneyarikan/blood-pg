@@ -25,8 +25,8 @@ pub enum Job {
     More
     /// List the tables again.
     Tables
-    /// Write the open result to a CSV file: the rows on screen, then those still unread.
-    Export { path: str, replace: bool, columns: Vec<str>, rows: Vec<Vec<Option<str>>> }
+    /// Write the open result to a file: the rows on screen, then those still unread.
+    Export { path: str, replace: bool, columns: Vec<Column>, rows: Vec<Vec<Option<str>>> }
     /// Run statements that change one row each, together: all of them or none.
     Apply { steps: Vec<str> }
     /// Read what the catalog does not know about the columns of a table, for `goal`.
@@ -99,8 +99,8 @@ pub enum Msg {
     Unknown(str)
     Result(ResultSet)
     Page { rows: Vec<Vec<Option<str>>>, more: bool }
-    /// The result is in the file `path`, `rows` rows in all.
-    Exported { path: str, rows: u64 }
+    /// The result is in the file `path`, `rows` rows in all. `shortened` values were cut to fit.
+    Exported { path: str, rows: u64, shortened: u64 }
     /// There is a file with that name already, so nothing was written.
     ExportExists
     /// The changes were made, and these are the rows as they are now.
@@ -303,33 +303,40 @@ priv fn read_catalog(mut c: pg.Conn) -> Msg needs { std.sys.Net, std.sys.Poll } 
 priv struct Stopped {}
 
 /// Writes every row to `file`, reading what is left one page at a time, and returns how many.
-// This one can fail in three ways. `export` below catches each of them separately.
-priv fn write_rows(mut c: pg.Conn, mut cursor: Cursor, file: std.sys.AtomicFile, columns: Vec<str>, rows: Vec<Vec<Option<str>>>, stop: std.sync.Atomic<bool>) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { pg.Error, std.sys.IoError, Stopped }
+// This one can fail in several ways. `export` below catches each of them separately. What a row looks
+// like in the file is up to the `Exporter`, which is in `results/export.blood`.
+priv fn write_rows(mut c: pg.Conn, mut cursor: Cursor, file: std.sys.AtomicFile, mut e: Exporter, rows: Vec<Vec<Option<str>>>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { pg.Error, std.sys.IoError, Stopped, Full }
 {
     let out = std.bytes.Bytes.new()
-    let names: Vec<Option<str>> = []
-    for name in columns { names.push(.Some(name.clone())) }
-    push_csv(mut out, names)
-    for row in rows { push_csv(mut out, row) }
-    file.write_all(out)?
-    let count = rows.len()
-    // `is` tests which case an enum or `Option` is in. `!` in front means "not".
-    while !(cursor is .None) {
-        // The server only stops a query it is running, so a request that comes between two pages
-        // has to be noticed here.
-        if stop.load(.Acquire) { fail Stopped {} }
-        let page = to_rows(fetch(mut c, mut cursor)?.rows)
-        out.clear()
-        for row in page { push_csv(mut out, row) }
-        file.write_all(out)?
-        count += page.len()
+    e.begin(rows, mut out)
+    let page = rows.clone()
+    while true {
+        for row in page {
+            // The server only stops a query it is running, so a request that comes between two pages
+            // has to be noticed here.
+            if e.rows % 1000 == 0 && stop.load(.Acquire) { fail Stopped {} }
+            if e.full(out.len()) is .Some(why) { fail Full { why: why.clone() } }
+            e.add(row, mut out)
+        }
+        // An Excel file can only be written at the very end.
+        if !(e.kind is .Excel) {
+            file.write_all(out)?
+            out.clear()
+        }
+        // `is` tests which case an enum or `Option` is in.
+        if cursor is .None { break }
+        page = to_rows(fetch(mut c, mut cursor)?.rows)
     }
-    count
+    e.finish(mut out)
+    file.write_all(out)?
 }
 
+/// The rows do not fit into the kind of file that was asked for.
+priv struct Full { why: str }
+
 /// Writes the open result to `target`, an absolute path.
-priv fn export(mut c: pg.Conn, mut cursor: Cursor, target: str, replace: bool, columns: Vec<str>, rows: Vec<Vec<Option<str>>>, stop: std.sync.Atomic<bool>) -> Msg
+priv fn export(mut c: pg.Conn, mut cursor: Cursor, target: str, replace: bool, columns: Vec<Column>, rows: Vec<Vec<Option<str>>>, stop: std.sync.Atomic<bool>) -> Msg
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs }
 {
     if (try std.sys.Fs.list(target)).is_ok() { return .ExportFailed { why: "$target is a folder", more: !(cursor is .None) } }
@@ -340,19 +347,22 @@ priv fn export(mut c: pg.Conn, mut cursor: Cursor, target: str, replace: bool, c
     }
     // `try { ... } catch { ... }` as an expression: the `.Ok` line gives the value if all goes well, and
     // otherwise the matching branch of `catch` does. `{ kind, .. }` takes one field and ignores the rest.
-    let result: Result<u64, str> = try {
-        .Ok(write_rows(mut c, mut cursor, file, columns, rows, stop)?)
+    let e = Exporter.new(file_kind(target), columns)
+    let result: Result<(), str> = try {
+        write_rows(mut c, mut cursor, file, mut e, rows, stop)?
+        .Ok(())
     } catch {
         std.sys.IoError { kind, .. } => .Err("Cannot write $target: $kind"),
         Stopped { .. } => .Err("Export cancelled"),
+        Full { why } => .Err(why.clone()),
         failure => .Err(explain(failure, "", std.u64.MAX)),
     }
     match result {
-        .Ok(count) => try {
+        .Ok(_) => try {
             // An open file has to be finished exactly once, with `commit` or `abort`. The compiler refuses
             // a path where that is forgotten or done twice.
             std.sys.AtomicFile.commit(move file)?
-            Msg.Exported { path: target.clone(), rows: count }
+            Msg.Exported { path: target.clone(), rows: e.rows, shortened: e.shortened }
         } catch { std.sys.IoError { kind, .. } => Msg.ExportFailed { why: "Cannot write $target: $kind", more: false } },
         .Err(why) => {
             std.sys.AtomicFile.abort(move file)

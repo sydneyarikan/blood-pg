@@ -4,7 +4,7 @@
 /// [[complete]] at the end is the way in. It goes through these steps:
 ///
 /// 1. `read_tokens` splits the SQL before the cursor into words, names and signs.
-/// 2. `find_sources` looks for the tables that are used, also after the cursor.
+/// 2. `read_statement` in `scopes.blood` looks for the tables that are used, also after the cursor.
 /// 3. `expected` decides from the last words what fits here: a table, a value, or a keyword.
 /// 4. `offer` collects what matches the word being typed, each with a score.
 /// 5. The list is sorted by score and cut to a sensible length.
@@ -16,6 +16,8 @@ pub struct Suggestion {
     /// What replaces the word being typed.
     pub insert: str
     priv score: u64
+    /// Whether it is a whole condition for a JOIN.
+    priv joins: bool = false
 }
 
 pub struct Completion {
@@ -34,9 +36,6 @@ priv struct Token {
     text: str
     start: u64
 }
-
-/// A table the query uses. `name` is empty for a subquery.
-priv struct Source { schema: str, name: str, alias: str }
 
 @derive(Copy, Eq)
 // `Object(ObjectKind)` carries which kind of thing is expected, such as a table or a role.
@@ -121,58 +120,6 @@ priv fn ends_source(word: str) -> bool {
     false
 }
 
-/// The tables a statement uses, wherever they are named, and the names its `WITH` defines.
-// `continue` goes on with the next word, and `break` leaves the inner loop.
-priv fn find_sources(t: Vec<Token>) -> (Vec<Source>, Vec<str>) {
-    let sources: Vec<Source> = []
-    let defined: Vec<str> = []
-    let n = t.len()
-    for i in 0..n {
-        // `name AS (` and `name AS MATERIALIZED (`.
-        if i > 0 && is_word(t, i, "as") && is_name(t[i - 1]) && is_word(t, 0, "with") {
-            let open = i + 1
-            while is_word(t, open, "not") || is_word(t, open, "materialized") { open += 1 }
-            if is_mark(t, open, "(") { defined.push(t[i - 1].text.clone()) }
-        }
-        let list = is_word(t, i, "from")
-        if !list && !is_word(t, i, "join") && !is_word(t, i, "update") && !is_word(t, i, "into") { continue }
-        let j = i + 1
-        while j < n {
-            while is_word(t, j, "only") || is_word(t, j, "lateral") { j += 1 }
-            let source = Source { schema: "", name: "", alias: "" }
-            if is_mark(t, j, "(") {
-                // A subquery: skip it, but keep its alias. What is inside is found on its own.
-                let depth: u64 = 0
-                while j < n {
-                    if is_mark(t, j, "(") { depth += 1 }
-                    if is_mark(t, j, ")") { depth -= 1 }
-                    j += 1
-                    if depth == 0 { break }
-                }
-            } else if j < n && is_name(t[j]) {
-                source.name = t[j].text.clone()
-                j += 1
-                while is_mark(t, j, ".") && j + 1 < n && is_name(t[j + 1]) {
-                    source.schema = source.name.clone()
-                    source.name = t[j + 1].text.clone()
-                    j += 2
-                }
-            } else {
-                break
-            }
-            if is_word(t, j, "as") { j += 1 }
-            if j < n && is_name(t[j]) && !(t[j].kind is .Word && ends_source(t[j].text)) {
-                source.alias = t[j].text.clone()
-                j += 1
-            }
-            sources.push(move source)
-            if !list || !is_mark(t, j, ",") { break }
-            j += 1
-        }
-    }
-    (sources, defined)
-}
-
 /// What belongs after the first `k` words.
 priv fn expected(cat: Catalog, t: Vec<Token>, k: u64) -> Expect {
     if k == 0 { return .Keyword }
@@ -230,9 +177,11 @@ priv fn offer(mut f: Finder, lower: str, tier: u64, label: str, detail: str, ins
     f.items.push(Suggestion { label: label.clone(), detail: detail.clone(), insert: insert.clone(), score: (q * 10 + tier) * 100 })
 }
 
-priv fn offer_fields(mut f: Finder, cat: Catalog, o: Object, tier: u64, owner: str) {
-    for field in o.fields {
-        let detail = if owner.is_empty() { field.kind.clone() } else { "${field.kind} · $owner" }
+priv fn offer_fields(mut f: Finder, cat: Catalog, fields: Vec<Field>, tier: u64, owner: str) {
+    for field in fields {
+        // A column without a name, which nothing can refer to.
+        if field.name == "?column?" { continue }
+        let detail = if owner.is_empty() { field.kind.clone() } else if field.kind.is_empty() { owner.clone() } else { "${field.kind} · $owner" }
         offer(mut f, field.lower, tier, field.name, detail, cat.written(field.name))
     }
 }
@@ -306,6 +255,7 @@ pub fn complete(cat: Catalog, text: str, caret: u64, asked: bool) -> Option<Comp
         }
     }
     // Names in front of a dot, as in `sales.orders.`, are collected from right to left.
+    // `k` is how many words come before all that.
     let k = before.len()
     let qualifiers: Vec<str> = []
     while k > 1 && is_mark(before, k - 1, ".") && is_name(before[k - 2]) {
@@ -313,28 +263,38 @@ pub fn complete(cat: Catalog, text: str, caret: u64, asked: bool) -> Option<Comp
         k -= 2
     }
     let qualified = !qualifiers.is_empty()
-    if typed.is_empty() && !qualified && !asked && open is .None { return .None }
+    // After ON, whole conditions can be offered before anything is typed.
+    let joins = !qualified && open is .None && is_word(before, k - std.num.min(k, 1), "on")
+    if typed.is_empty() && !qualified && !asked && open is .None && !joins { return .None }
     // A dot after something that is no name, as in `1.`.
     if !qualified && is_mark(before, before.len() - std.num.min(before.len(), 1), ".") { return .None }
 
     let all = before.slice(0, k)
     let (after, _) = read_tokens(text[caret..].clone())
+    // This keeps the word being typed from joining what comes after it into a table and alias. It also
+    // marks the place of the cursor, whose scope decides which tables can be used there.
+    all.push(Token { kind: .Mark, text: "", start: 0 })
     for i in 0..after.len() {
         if is_mark(after, i, ";") { break }
-        // Keeps the word being typed from joining what comes after it into a table and alias.
-        if i == 0 { all.push(Token { kind: .Mark, text: "", start: 0 }) }
         all.push(after[i].clone())
     }
-    let (sources, defined) = find_sources(all)
+    let r = read_statement(move all)
+    let here = r.scope[k]
+    // The tables that can be used here, those of this very query first.
+    let near: Vec<Source> = []
+    let far: Vec<Source> = []
+    for s in r.sources { if s.scope == here { near.push(s.clone()) } else if sees(r.around, here, s.scope) { far.push(s.clone()) } }
     let expect = expected(cat, before, k)
-    let f = Finder { typed, items: [], seen: Set.new() }
+    let f = Finder { typed: typed.clone(), items: [], seen: Set.new() }
 
     if qualified {
         let owner = qualifiers[0]
-        for s in sources {
-            let called = if s.alias.is_empty() { s.name.clone() } else { s.alias.clone() }
-            if called != owner || expect is .Object(_) { continue }
-            for o in cat.objects { if matches_source(o, s) { offer_fields(mut f, cat, o, 0, "") } }
+        if !(expect is .Object(_)) {
+            for list in [near.clone(), far.clone()] {
+                // An alias of this query hides the same alias further out.
+                if !f.items.is_empty() { break }
+                for s in list { if called(s) == owner { offer_fields(mut f, cat, columns_of(cat, r, s), 0, "") } }
+            }
         }
         for o in cat.objects {
             if o.schema != owner || o.kind is .Schema | .Role { continue }
@@ -345,14 +305,25 @@ pub fn complete(cat: Catalog, text: str, caret: u64, asked: bool) -> Option<Comp
         // `schema.table.column`, or a table that the query does not name yet.
         for o in cat.objects {
             if !(o.kind is .Relation) || (o.name != owner && o.lower != owner) || expect is .Object(_) { continue }
-            if if qualifiers.len() > 1 { o.schema == qualifiers[1] } else { o.visible && f.items.is_empty() } { offer_fields(mut f, cat, o, 0, "") }
+            if if qualifiers.len() > 1 { o.schema == qualifiers[1] } else { o.visible && f.items.is_empty() } { offer_fields(mut f, cat, o.fields, 0, "") }
         }
     } else {
         match expect {
             .Object(kind) => {
-                if kind is .Relation { for name in defined { offer(mut f, name.lower(), 0, name, "from WITH", cat.written(name)) } }
+                if kind is .Relation { for d in r.defined { offer(mut f, d.name.lower(), 0, d.name, "from WITH", cat.written(d.name)) } }
+                // After JOIN, tables with a foreign key to or from the ones before are likelier.
+                let related: Set<u32> = Set.new()
+                if is_word(before, k - 1, "join") {
+                    for s in near {
+                        let .Some(i) = table_of(cat, r, s) else { continue }
+                        for l in cat.links {
+                            if l.from == cat.objects[i].oid { let _ = related.insert(l.to) }
+                            if l.to == cat.objects[i].oid { let _ = related.insert(l.from) }
+                        }
+                    }
+                }
                 for o in cat.objects {
-                    if o.kind == kind { offer_object(mut f, cat, o, 1, false) }
+                    if o.kind == kind { offer_object(mut f, cat, o, if o.kind is .Relation && related.contains(o.oid) { 0 } else { 1 }, false) }
                     else if o.kind is .Schema && !(kind is .Role) { offer_object(mut f, cat, o, 2, false) }
                 }
                 // Such as `FROM ONLY` and `DROP TABLE IF EXISTS`.
@@ -360,13 +331,15 @@ pub fn complete(cat: Catalog, text: str, caret: u64, asked: bool) -> Option<Comp
             },
             .Keyword => if open is .None { offer_keywords(mut f, cat, upper) },
             .Value => {
-                for s in sources {
-                    if !s.alias.is_empty() { offer(mut f, s.alias.lower(), 0, s.alias, if s.name.is_empty() { "subquery" } else { "alias of ${s.name}" }, cat.written(s.alias)) }
-                    for o in cat.objects { if matches_source(o, s) { offer_fields(mut f, cat, o, 0, if sources.len() > 1 { o.name.clone() } else { "" }) } }
-                }
+                if joins { offer_joins(mut f, cat, r, near, k) }
+                // Without a word to go on, only those are worth showing unasked.
+                if typed.is_empty() && !asked && open is .None { return finished(move f, from, caret, text) }
+                let several = near.len() + far.len() > 1
+                for s in near { offer_source(mut f, cat, r, s, 0, several) }
+                for s in far { offer_source(mut f, cat, r, s, 1, several) }
                 if open is .None { offer_keywords(mut f, cat, upper) }
                 for o in cat.objects {
-                    if o.kind is .Relation && !o.system && sources.is_empty() { offer_fields(mut f, cat, o, 2, o.name) }
+                    if o.kind is .Relation && !o.system && near.is_empty() && far.is_empty() { offer_fields(mut f, cat, o.fields, 2, o.name) }
                     if o.kind is .Index | .Role | .Sequence { continue }
                     if o.system && f.typed.is_empty() { continue }
                     offer_object(mut f, cat, o, if o.kind is .Function { 3 } else { 4 }, false)
@@ -374,9 +347,37 @@ pub fn complete(cat: Catalog, text: str, caret: u64, asked: bool) -> Option<Comp
             },
         }
     }
+    finished(move f, from, caret, text)
+}
+
+/// Offers an alias and the columns of its table.
+priv fn offer_source(mut f: Finder, cat: Catalog, r: Reading, s: Source, tier: u64, several: bool) {
+    if !s.alias.is_empty() { offer(mut f, s.alias.lower(), tier, s.alias, if s.name.is_empty() { "subquery" } else { "alias of ${s.name}" }, cat.written(s.alias)) }
+    offer_fields(mut f, cat, columns_of(cat, r, s), tier, if several { called(s) } else { "" })
+}
+
+/// After `JOIN b ON`, offers the conditions that connect `b` with the tables before it.
+priv fn offer_joins(mut f: Finder, cat: Catalog, r: Reading, near: Vec<Source>, k: u64) {
+    let earlier: Vec<Source> = []
+    for s in near { if s.at < k { earlier.push(s.clone()) } }
+    if earlier.len() < 2 { return }
+    let joined = earlier[earlier.len() - 1].clone()
+    for i in 0..earlier.len() - 1 {
+        for text in join_conditions(cat, r, joined, earlier[i]) {
+            let count = f.items.len()
+            offer(mut f, text.lower(), 0, text, "foreign key", text)
+            if f.items.len() > count { f.items[count].joins = true }
+        }
+    }
+}
+
+/// Sorts what was found, and leaves out what would not help.
+priv fn finished(move f: Finder, from: u64, caret: u64, text: str) -> Option<Completion> {
     let items = move f.items
     // Lower scores first. When two are equal the shorter name wins, and then the alphabet.
     items.sort_by { x, y =>
+        // Conditions for a JOIN come before everything else.
+        if x.joins != y.joins { return if x.joins { .Less } else { .Greater } }
         match x.score.cmp(y.score) {
             .Equal => match x.label.len().cmp(y.label.len()) { .Equal => x.label.cmp(y.label), shorter => shorter },
             better => better,

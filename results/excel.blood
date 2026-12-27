@@ -1,0 +1,189 @@
+/// Writes Excel files (`.xlsx`).
+///
+/// Such a file is a ZIP archive with a few XML files in it. Most of them always look the same, and are
+/// the constants below. Only the sheet with the rows differs. The archive needs to know the size of the
+/// sheet before it is written, so unlike the other kinds the whole sheet is kept in memory.
+///
+/// Numbers and dates become real numbers and dates, so that Excel can calculate with them. But Excel
+/// keeps only 15 digits of a number. Longer ones, such as large ids, are written as text and stay exact.
+namespace blood_pg
+
+/// Excel's own limits, without the row of names.
+pub const EXCEL_ROWS: u64 = 1_048_575
+pub const EXCEL_COLUMNS: u64 = 16_384
+priv const EXCEL_TEXT: u64 = 32_767
+/// And one of ours, for the memory it takes.
+pub const EXCEL_BYTES: u64 = 200_000_000
+
+// Raw texts, from `r#"` to `"#`, because XML is full of quotes.
+priv const XML: str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#
+priv const TYPES: str = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#
+priv const ROOT: str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+priv const BOOK: str = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Result" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+priv const PARTS: str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#
+// The looks a cell can have, in this order: 0 plain, 1 bold for the names, 2 a date, 3 a date with time.
+priv const STYLES: str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy\-mm\-dd"/><numFmt numFmtId="165" formatCode="yyyy\-mm\-dd\ hh:mm:ss"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs></styleSheet>"#
+priv const SHEET: str = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>"#
+
+/// `text` as it may stand in XML. Characters that XML does not allow at all are left out.
+priv fn xml_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == '&' { out.push("&amp;") }
+        else if c == '<' { out.push("&lt;") }
+        else if c == '>' { out.push("&gt;") }
+        // As itself, it would be read as an ordinary line break.
+        else if c == '\r' { out.push("&#13;") }
+        else if (c >= 32 || c == '\t' || c == '\n') && c != 0xFFFE && c != 0xFFFF { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// What Excel calls a column: A to Z, then AA, AB and so on.
+pub fn column_letters(column: u64) -> str {
+    let out = ""
+    let n = column + 1
+    while n > 0 {
+        let letter = (n - 1) % 26
+        let next = ""
+        std.text.push_scalar(mut next, 'A' + letter.to_u32())
+        out = "$next$out"
+        n = (n - 1) / 26
+    }
+    out
+}
+
+/// A text with Excel's own way of counting its length, at most as long as a cell may be. The second value
+/// says whether it was cut.
+// Excel counts in UTF-16, where a character beyond the first 65536, such as an emoji, counts as two.
+priv fn cell_text(text: str) -> (str, bool) {
+    if text.len() <= EXCEL_TEXT { return (text.clone(), false) }
+    let out = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        count += if c > 0xFFFF { 2 } else { 1 }
+        if count > EXCEL_TEXT { return (out, true) }
+        std.text.push_scalar(mut out, c)
+    }
+    (out, false)
+}
+
+/// Whether Excel can hold this number without losing digits.
+priv fn fits_excel(text: str) -> bool {
+    if !is_json_number(text) { return false }
+    let digits: u64 = 0
+    for c in text.chars() {
+        if c == 'e' || c == 'E' { break }
+        // Zeros at the front do not count.
+        if c >= '0' && c <= '9' && (digits > 0 || c != '0') { digits += 1 }
+    }
+    let value: Option<f64> = try std.num.parse_f64(text)
+    digits <= 15 && (match value { .Some(x) => x < 1.0e300 && x > -1.0e300, .None => false })
+}
+
+/// The number in `text` from `from` to `to`, if there are only digits.
+priv fn digits_at(text: str, from: u64, to: u64) -> Option<u64> {
+    if to > text.len() { return .None }
+    for i in from..to { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    let out: Option<u64> = try std.num.parse_u64(text[from..to])
+    out
+}
+
+/// A date such as `2024-05-17`, or one with a time behind it, as Excel counts it: in days since the end
+/// of 1899. Nothing for dates that Excel does not know, such as those before 1900.
+pub fn excel_date(text: str) -> Option<str> {
+    // `?` cannot be used here, because `.None` is not a failure. So each part is taken out with `let … else`.
+    let .Some(year) = digits_at(text, 0, 4) else { return .None }
+    let .Some(month) = digits_at(text, 5, 7) else { return .None }
+    let .Some(day) = digits_at(text, 8, 10) else { return .None }
+    // Excel believes that 1900 was a leap year, so its count is right only from March 1900 on.
+    if year < 1900 || (year == 1900 && month < 3) || month == 0 || day == 0 || text.byte(4) != '-' { return .None }
+    // Counting years from March puts the leap day at the end, which makes this a simple sum.
+    let y = if month > 2 { year } else { year - 1 }
+    let m = if month > 2 { month - 3 } else { month + 9 }
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 693_899
+    if text.len() == 10 { return .Some("$days") }
+    if text.byte(10) != ' ' { return .None }
+    let .Some(hours) = digits_at(text, 11, 13) else { return .None }
+    let .Some(minutes) = digits_at(text, 14, 16) else { return .None }
+    let .Some(seconds) = digits_at(text, 17, 19) else { return .None }
+    let millis: u64 = 0
+    if text.len() > 19 {
+        // Up to three digits after the point. Excel shows no more than that.
+        if text.byte(19) != '.' { return .None }
+        let scale: u64 = 100
+        for i in 20..text.len() {
+            // Anything else, such as `BC` at the end, is no date for Excel.
+            if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+            millis += (text.byte(i) - '0').to_u64() * scale
+            scale /= 10
+        }
+    }
+    let share = (((hours * 60 + minutes) * 60 + seconds) * 1000 + millis).to_f64() / 86_400_000.0
+    .Some(std.text.fmt_f64_fixed(days.to_f64() + share, 9))
+}
+
+/// Writes the start of the sheet, up to and with the row of column names.
+priv fn begin_sheet(mut out: std.bytes.Bytes, columns: Vec<Column>, sample: Vec<Vec<Option<str>>>) {
+    out.push_str("$XML$SHEET")
+    for c in 0..columns.len() {
+        let widest = characters(columns[c].name)
+        for r in 0..std.num.min(sample.len(), 200) { if sample[r][c] is .Some(text) { widest = std.num.max(widest, std.num.min(characters(text), 60)) } }
+        // A date is shown in full, or else as `####`.
+        let width = std.num.clamp(widest + 3, 8, 60)
+        out.push_str("<col min=\"${c + 1}\" max=\"${c + 1}\" width=\"$width\" customWidth=\"1\"/>")
+    }
+    out.push_str("</cols><sheetData><row r=\"1\">")
+    for c in 0..columns.len() { push_text_cell(mut out, "${column_letters(c)}1", columns[c].name, 1) }
+    out.push_str("</row>")
+}
+
+// A text is always marked as text (`inlineStr`). So a value that begins with `=` never becomes a formula.
+priv fn push_text_cell(mut out: std.bytes.Bytes, place: str, text: str, style: u64) {
+    out.push_str("<c r=\"$place\"${if style > 0 { " s=\"$style\"" } else { "" }} t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+    out.push_str(xml_text(text))
+    out.push_str("</t></is></c>")
+}
+
+/// Writes one row, and returns how many of its values had to be cut.
+priv fn push_sheet_row(mut out: std.bytes.Bytes, columns: Vec<Column>, row: Vec<Option<str>>, number: u64) -> u64 {
+    let cut: u64 = 0
+    out.push_str("<row r=\"$number\">")
+    for c in 0..row.len() {
+        // NULL leaves the cell empty.
+        let .Some(text) = row[c].clone() else { continue }
+        let place = "${column_letters(c)}$number"
+        let oid = columns[c].type_oid
+        if columns[c].numeric && fits_excel(text) {
+            out.push_str("<c r=\"$place\"><v>$text</v></c>")
+            continue
+        }
+        if oid == pg.BOOL {
+            out.push_str("<c r=\"$place\" t=\"b\"><v>${if text == "t" { "1" } else { "0" }}</v></c>")
+            continue
+        }
+        // Not for times with a time zone, which Excel does not have.
+        if oid == pg.DATE || oid == pg.TIMESTAMP {
+            if excel_date(text) is .Some(days) {
+                out.push_str("<c r=\"$place\" s=\"${if oid == pg.DATE { "2" } else { "3" }}\"><v>$days</v></c>")
+                continue
+            }
+        }
+        let (short, was_cut) = cell_text(text)
+        if was_cut { cut += 1 }
+        push_text_cell(mut out, place, short, 0)
+    }
+    out.push_str("</row>")
+    cut
+}
+
+/// The whole file around the finished sheet.
+priv fn pack_workbook(sheet: [u8]) -> Vec<u8> {
+    let book = zip.Archive.new()
+    for (path, text) in [("[Content_Types].xml", TYPES), ("_rels/.rels", ROOT), ("xl/workbook.xml", BOOK), ("xl/_rels/workbook.xml.rels", PARTS), ("xl/styles.xml", STYLES)] {
+        // These names and sizes are always valid, so adding them cannot fail.
+        let _ = try book.put(path, std.bytes.of_str("$XML$text").view_of(), .Deflated)
+    }
+    let _ = try book.put("xl/worksheets/sheet1.xml", sheet, .Deflated)
+    zip.Archive.to_bytes(book)
+}

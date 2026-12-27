@@ -1,0 +1,135 @@
+/// Writes results to files: CSV, JSON, Markdown or Excel. The end of the file name decides which.
+///
+/// An [[Exporter]] turns rows into the text of the file, a page at a time, so that a result never has to
+/// be in memory as a whole. (Excel is the exception, see `excel.blood`.) It is used in three steps:
+/// [[Exporter.begin]], then [[Exporter.add]] for each row, and [[Exporter.finish]]. The file itself is
+/// written by `export` in `server/db.blood`.
+namespace blood_pg
+
+@derive(Copy, Eq, Show)
+pub enum FileKind { Csv, Json, Markdown, Excel }
+
+/// What each kind is called, and how its file names end.
+// The order is also the one in which Tab goes through them.
+priv const FILE_KINDS: [(FileKind, str, str); 4] = [(.Csv, "CSV", ".csv"), (.Json, "JSON", ".json"), (.Excel, "Excel", ".xlsx"), (.Markdown, "Markdown", ".md")]
+
+/// The kind of file that `path` asks for. Anything unknown becomes CSV.
+pub fn file_kind(path: str) -> FileKind {
+    for (kind, _, ending) in FILE_KINDS { if path.lower().ends_with(ending) { return kind } }
+    .Csv
+}
+
+pub fn kind_name(kind: FileKind) -> str {
+    for (k, name, _) in FILE_KINDS { if k == kind { return name.clone() } }
+    ""
+}
+
+/// `path` with the ending of the next kind.
+pub fn next_kind(path: str) -> str {
+    for i in 0..FILE_KINDS.len() {
+        let (_, _, ending) = FILE_KINDS[i]
+        if path.lower().ends_with(ending) { return "${path[..path.len() - ending.len()]}${FILE_KINDS[(i + 1) % FILE_KINDS.len()].2}" }
+    }
+    "$path.csv"
+}
+
+/// A file name to suggest for the result called `title`.
+pub fn file_name(title: str, kind: FileKind) -> str {
+    let out: str = ""
+    for c in title.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c >= 160
+        std.text.push_scalar(mut out, if plain { c } else { '-' })
+    }
+    for (k, _, ending) in FILE_KINDS { if k == kind { out.push(ending) } }
+    out
+}
+
+pub struct Exporter {
+    pub kind: FileKind
+    pub columns: Vec<Column>
+    pub rows: u64 = 0
+    /// How many values were too long for Excel and lost their end.
+    pub shortened: u64 = 0
+}
+
+pub fn Exporter.new(kind: FileKind, columns: Vec<Column>) -> Exporter {
+    let list = columns.clone()
+    if kind is .Json {
+        // Two columns can have the same name, but in a JSON object the second would replace the first.
+        let used: Set<str> = Set.new()
+        for i in 0..list.len() {
+            let name = list[i].name.clone()
+            let n: u64 = 2
+            while used.contains(name) {
+                name = "${list[i].name}_$n"
+                n += 1
+            }
+            let _ = used.insert(name.clone())
+            list[i].name = name
+        }
+    }
+    Exporter { kind, columns: list }
+}
+
+/// A value in a Markdown table, where a line break or `|` would end the cell.
+priv fn markdown_cell(text: str) -> str { text.replace("\\", "\\\\").replace("|", "\\|").replace("\r\n", "<br>").replace("\n", "<br>").replace("\r", " ").replace("<br><br>", "<br>&nbsp;<br>") }
+
+/// Writes what comes before the first row. `sample` are some rows to measure columns by.
+pub fn Exporter.begin(e: Exporter, sample: Vec<Vec<Option<str>>>, mut out: std.bytes.Bytes) {
+    match e.kind {
+        .Csv => {
+            let names: Vec<Option<str>> = []
+            for c in e.columns { names.push(.Some(c.name.clone())) }
+            push_csv(mut out, names)
+        },
+        .Json => out.push_str("["),
+        .Markdown => {
+            for c in e.columns { out.push_str("| ${markdown_cell(c.name)} ") }
+            out.push_str("|\n")
+            // The colon aligns numbers to the right.
+            for c in e.columns { out.push_str(if c.numeric { "| ---: " } else { "| --- " }) }
+            out.push_str("|\n")
+        },
+        .Excel => begin_sheet(mut out, e.columns, sample),
+    }
+}
+
+pub fn Exporter.add(mut e: Exporter, row: Vec<Option<str>>, mut out: std.bytes.Bytes) {
+    match e.kind {
+        .Csv => push_csv(mut out, row),
+        .Json => {
+            out.push_str(if e.rows == 0 { "\n  " } else { ",\n  " })
+            out.push_str(row_as_json(e.columns, row))
+        },
+        .Markdown => {
+            for value in row { out.push_str("| ${markdown_cell(value.clone() ?? "")} ") }
+            out.push_str("|\n")
+        },
+        // Row 1 holds the column names.
+        .Excel => e.shortened += push_sheet_row(mut out, e.columns, row, e.rows + 2),
+    }
+    e.rows += 1
+}
+
+/// Writes what comes after the last row. For Excel, it also packs everything into the final file.
+pub fn Exporter.finish(e: Exporter, mut out: std.bytes.Bytes) {
+    match e.kind {
+        .Csv | .Markdown => {},
+        .Json => out.push_str(if e.rows == 0 { "]\n" } else { "\n]\n" }),
+        .Excel => {
+            out.push_str("</sheetData></worksheet>")
+            let packed = pack_workbook(out.view_of())
+            out.clear()
+            out.push_bytes(packed.view_of())
+        },
+    }
+}
+
+/// Why no more rows fit into this kind of file, if that is so.
+pub fn Exporter.full(e: Exporter, size: u64) -> Option<str> {
+    if !(e.kind is .Excel) { return .None }
+    if e.columns.len() > EXCEL_COLUMNS { return .Some("Excel allows only $EXCEL_COLUMNS columns") }
+    if e.rows >= EXCEL_ROWS { return .Some("Excel allows only $EXCEL_ROWS rows and the names. Use CSV for this many") }
+    if size > EXCEL_BYTES { return .Some("This result is too large for an Excel file. Use CSV for it") }
+    .None
+}

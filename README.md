@@ -78,8 +78,8 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 |---|---|
 | Anywhere | `F2` history, `F3` kept queries, `F7` server activity, `F8` map of tables, `F9` databases, `Tab` next pane, `Ctrl-T`/`Ctrl-G`/`Ctrl-X` new/next/close tab, `Ctrl-C` cancel the query, `Ctrl-Q` quit |
 | Tables | `Enter` show rows or fold a schema, `d` columns, `a` add a row, `g` test data, `w` collected changes, `i` import CSV, `/` filter, `r` reload |
-| Editor | `F5` or `Ctrl-R` run the statement at the cursor, `F6` run everything, `F4` plan, `Ctrl-S` keep the query, `Tab` accept a suggestion, `Ctrl-Space` ask for suggestions, `Ctrl-P`/`Ctrl-N` older/newer query, `Ctrl-Z` undo |
-| Results | `Enter` whole row, `f` follow a foreign key, `b` go back, `s` sort, `/` search, `c` copy, `e` change the cell, `a` add a row, `d` delete the row, `w` collected changes, `v` look into JSON, `p` chart, `x` export to CSV |
+| Editor | `F5` or `Ctrl-R` run the statement at the cursor, `F6` run everything, `F4` plan, `Ctrl-F` format, `Ctrl-S` keep the query, `Tab` accept a suggestion, `Ctrl-Space` ask for suggestions, `Ctrl-P`/`Ctrl-N` older/newer query, `Ctrl-Z` undo |
+| Results | `Enter` whole row, `f` follow a foreign key, `b` go back, `s` sort, `/` search, `c` copy, `e` change the cell, `a` add a row, `d` delete the row, `w` collected changes, `v` look into JSON, `p` chart, `x` export to a file |
 
 ## What it can do
 
@@ -88,6 +88,8 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 - **Changing rows.** `e` changes a cell, `a` adds a row and `d` deletes one. You always see the exact SQL first, and `y` runs it. The result must come straight from a table and include its primary key. If someone else changed the cell meanwhile, nothing is changed.
 - **Several changes together.** Press `s` instead of `y` to collect a change. The grid shows collected values in yellow and rows to be deleted in red. `w` lists them, and `y` there makes all of them in one transaction: if one fails, none is made. They are kept only while the program runs.
 - **Test data.** `g` on a table writes an `INSERT` for as many rows as you like into the editor, and runs nothing. It follows foreign keys, enums and simple rules, and picks values that suit the column names. Look at it, change it, and press `F5`. Rows that would repeat something unique are left out.
+- **Formatting.** `Ctrl-F` lays out the SQL in the editor: clauses on lines of their own, long lists one item per line. Only spaces and line breaks change, and keywords become capitals if the statement begins with one. `Ctrl-Z` takes it back. Statements such as `CREATE TABLE` are left alone.
+- **Export** writes CSV, JSON, Excel or Markdown, depending on how the file name ends. `Tab` goes through them.
 - **CSV import** adds rows to a table. The first line of the file must name its columns. If any line is wrong, no rows are added.
 - **Plan** runs the statement to measure it only if it is a single query that reads; anything else is only estimated. A `SELECT` that calls a function with side effects does run.
 - **Server activity** refreshes every two seconds over a connection of its own, and can cancel a query that is stuck.
@@ -103,8 +105,9 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 | `editing/` | changing, adding and deleting rows, collected changes, and test data |
 | `redis_db/` | the Redis screen, and talking to Redis |
 | `server/` | talking to PostgreSQL in the background, understanding SQL text, and reading what a database contains |
-| `screen/` | the state of the main screen, its keys, panels, completion and drawing. It never touches the network, so tests need no server |
-| `results/` | what can be done with a result: sorting, copying, CSV, JSON, plans, charts and the map |
+| `screen/` | the state of the main screen, its keys, panels and drawing. It never touches the network, so tests need no server |
+| `results/` | what can be done with a result: sorting, copying, CSV, JSON, Excel, plans, charts and the map |
+| `writing/` | help with writing SQL: completion and formatting |
 | `storage/` | the files it keeps: saved connections, history and kept queries |
 
 ## Completion
@@ -113,11 +116,14 @@ Suggestions appear while you type. They know the schemas, tables, views, columns
 
 The names are read when you connect, after you create, alter or drop something here, and when you press `r` in the table list. Press `r` after changes made by another program.
 
-It reads the words around the caret rather than parsing SQL, so in nested queries it may also offer columns from an outer or inner query. The columns of subqueries and `WITH` queries are not known.
+After `JOIN orders o ON` it offers the whole condition if there is a foreign key, such as `o.customer_id = c.id`. The columns of subqueries and `WITH` queries are known too, and tables are offered only where they can be used.
+
+It reads the words around the caret rather than parsing SQL, so in unusual queries it can miss something. The columns that a function returns are known only if the query names them.
 
 ## Good to know
 
-- An export covers the whole result, not only the rows on screen. It reads the rest straight into the file, so those rows cannot be scrolled to afterwards; run the query again for that. The file appears only once it is complete. `NULL` is an empty field and an empty text is `""`, as in PostgreSQL's own CSV.
+- An export covers the whole result, not only the rows on screen. It reads the rest straight into the file, so those rows cannot be scrolled to afterwards; run the query again for that. The file appears only once it is complete. In CSV, `NULL` is an empty field and an empty text is `""`, as in PostgreSQL's own CSV.
+- In Excel files, numbers and dates are real numbers and dates. Numbers with more than 15 digits, times with a time zone and dates before 1900 are written as text, because Excel cannot hold them exactly. Excel allows 1,048,575 rows and 32,767 characters in a cell; longer values are cut, and the program tells you how many.
 - Only one result can be read on at a time. Running something else, in any tab, leaves the others with the rows they have.
 - Copying uses `wl-copy`, `xclip` or `xsel`. Without one of them it asks the terminal, and some terminals ignore that.
 - Kept queries are in `~/.config/blood-pg/queries.json`, per database.

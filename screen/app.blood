@@ -102,6 +102,8 @@ pub struct App {
     /// The file name being typed for an export, and the one last used.
     pub export_name: Option<str> = .None
     pub export_to: str = ""
+    /// The kind of file last written, which is suggested again.
+    pub export_kind: FileKind = .Csv
     /// Asking whether to replace the file that is already there.
     pub export_replace: bool = false
     pub exporting: bool = false
@@ -458,6 +460,20 @@ priv fn put_text(mut a: App, text: str) {
     let _ = a.editor.replace_range(0, end, text)
 }
 
+/// Lays out the SQL in the editor. Undo takes it back in one step.
+priv fn lay_out_editor(mut a: App) {
+    let old = a.editor.text()
+    let caret = a.editor.caret()
+    let (new, skipped) = formatted(old)
+    if new != old {
+        put_text(mut a, new)
+        // The field has no way to put the cursor somewhere, so it walks there from the end.
+        let to = moved_caret(old, caret, new)
+        for _b in 0..characters(new[to..].clone().replace("\r", "")) { let _ = a.editor.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT, mods: 0, kind: terminal.KEY_PRESS }) }
+    }
+    say(mut a, if skipped > 0 { "${if skipped == 1 { "One statement was" } else { "$skipped statements were" }} left as it was: only queries and changes of rows are laid out." } else if new == old { "Nothing to change in the layout." } else { "Laid out. Ctrl-Z takes it back." }, false)
+}
+
 /// Steps to an older or newer query. The newest step is what was being written.
 priv fn recall(mut a: App, older: bool) {
     let n = a.history.len()
@@ -540,20 +556,19 @@ priv fn ask_export(mut a: App) {
     if a.busy || a.cancelling { say(mut a, "Wait for the running query, or cancel it with Ctrl-C.", true) }
     else if a.grid.total is .Some(_) || a.grid.cut { say(mut a, "The rows that were not on screen are gone. Run the query again to export all of them.", true) }
     else {
-        a.export_name = .Some(csv_name(a.grid.title))
+        a.export_name = .Some(file_name(a.grid.title, a.export_kind))
         a.export_replace = false
     }
 }
 
 priv fn start_export(mut a: App, name: str) {
     if a.busy || a.cancelling { return }
-    let columns: Vec<str> = []
-    for c in a.grid.columns { columns.push(c.name.clone()) }
     // As on screen: only the rows that match, in their order.
     let rows: Vec<Vec<Option<str>>> = []
     for r in a.grid.view { rows.push(a.grid.rows[r].clone()) }
-    let job = Job.Export { path: name.clone(), replace: a.export_replace, columns, rows }
+    let job = Job.Export { path: name.clone(), replace: a.export_replace, columns: a.grid.columns.clone(), rows }
     a.export_to = name.clone()
+    a.export_kind = file_kind(name)
     a.export_name = .None
     a.exporting = true
     say(mut a, "", false)
@@ -576,6 +591,8 @@ priv fn export_key(mut a: App, name: str, ev: terminal.Event) -> tui.Action {
         a.export_name = .None
     } else if code == terminal.KEY_ENTER {
         if !name.trim().is_empty() { start_export(mut a, name.trim()) }
+    } else if code == terminal.KEY_TAB {
+        a.export_name = .Some(next_kind(name))
     } else if edit_line(name, code, mods) is .Some(text) {
         a.export_name = .Some(text.clone())
     } else {
@@ -651,8 +668,8 @@ priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
             a.grid.more = more
             say(mut a, if more { "${a.grid.rows.len()} rows so far, more below" } else { "${a.grid.rows.len()} rows, all read" }, false)
         },
-        .Exported { path, rows } => {
-            say(mut a, "Exported $rows ${if rows == 1 { "row" } else { "rows" }} to $path", false)
+        .Exported { path, rows, shortened } => {
+            say(mut a, "Exported $rows ${if rows == 1 { "row" } else { "rows" }} to $path${if shortened > 0 { ". $shortened ${if shortened == 1 { "value was" } else { "values were" }} cut to 32767 characters, the most that fit into an Excel cell" } else { "" }}", false)
             a.grid.more = false
             if rows > a.grid.rows.len() { a.grid.total = .Some(rows) }
         },
@@ -993,7 +1010,9 @@ priv fn editor_key(mut a: App, ev: terminal.Event) -> tui.Action {
     }
     let was_open = a.completion is .Some(_)
     a.completion = .None
-    if hit(ev, 'p', terminal.MOD_CTRL) {
+    if hit(ev, 'f', terminal.MOD_CTRL) {
+        lay_out_editor(mut a)
+    } else if hit(ev, 'p', terminal.MOD_CTRL) {
         recall(mut a, true)
     } else if hit(ev, 'n', terminal.MOD_CTRL) {
         recall(mut a, false)

@@ -1,0 +1,325 @@
+/// Finds out which tables a query uses, where each can be seen, and which columns they have, also when
+/// they are not tables but subqueries or `WITH` queries.
+///
+/// Brackets divide a query into scopes. In
+///
+///     SELECT * FROM a WHERE id IN (SELECT a_id FROM b)
+///
+/// `b` can only be used inside the brackets, while `a` can be used in both places. [[read_scopes]] gives
+/// every word the number of its scope, and [[sees]] tells whether one scope can use what is in another.
+///
+/// [[find_sources]] then looks for the tables, and [[columns_of]] for their columns. For a subquery that
+/// means reading what stands between `SELECT` and `FROM`, and so it may call itself again for the
+/// tables in there. The words come from `read_tokens` in `completion.blood`.
+namespace blood_pg
+
+/// A table that the query uses. `name` is empty for a subquery or a function.
+priv struct Source {
+    schema: str
+    name: str
+    alias: str
+    /// Column names that follow the alias, as in `AS t(a, b)`.
+    names: Vec<str> = []
+    /// Where it is named, counted in tokens, and in which scope.
+    at: u64
+    scope: u64
+    /// The tokens between the brackets of a subquery.
+    body: Option<(u64, u64)> = .None
+}
+
+/// A query that `WITH` gives a name.
+priv struct Defined { name: str, names: Vec<str>, body: (u64, u64) }
+
+/// The scope around a scope that is not inside any brackets.
+priv const OUTSIDE: u64 = 18_446_744_073_709_551_615
+
+/// For each token the number of its scope, and for each scope the one around it.
+// `UNION` and the like begin a new scope too, because the queries on both sides know nothing about
+// each other's tables.
+priv fn read_scopes(t: Vec<Token>) -> (Vec<u64>, Vec<u64>) {
+    let of: Vec<u64> = []
+    let around: Vec<u64> = [OUTSIDE]
+    // The scopes that are open at the moment, the innermost last.
+    let open: Vec<u64> = [0]
+    for i in 0..t.len() {
+        let top = open[open.len() - 1]
+        if is_mark(t, i, "(") {
+            of.push(top)
+            open.push(around.len())
+            around.push(top)
+            continue
+        }
+        if is_mark(t, i, ")") && open.len() > 1 {
+            let _ = try open.pop()
+        } else if is_word(t, i, "union") || is_word(t, i, "intersect") || is_word(t, i, "except") {
+            open[open.len() - 1] = around.len()
+            around.push(around[top])
+        }
+        of.push(open[open.len() - 1])
+    }
+    (of, around)
+}
+
+/// Whether something in scope `inner` can use a table of scope `outer`.
+priv fn sees(around: Vec<u64>, inner: u64, outer: u64) -> bool {
+    let at = inner
+    while at != OUTSIDE {
+        if at == outer { return true }
+        at = around[at]
+    }
+    false
+}
+
+/// Past the bracket that closes the one at `open`.
+priv fn past_brackets(t: Vec<Token>, open: u64) -> u64 {
+    let depth: u64 = 0
+    let j = open
+    while j < t.len() {
+        if is_mark(t, j, "(") { depth += 1 }
+        if is_mark(t, j, ")") { depth -= 1 }
+        j += 1
+        if depth == 0 { break }
+    }
+    j
+}
+
+/// The names in a list such as `(a, b)` that starts at `open`. Types after the names are skipped.
+priv fn names_in(t: Vec<Token>, open: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in open + 1..past_brackets(t, open) { if is_name(t[j]) && (is_mark(t, j - 1, "(") || is_mark(t, j - 1, ",")) { out.push(t[j].text.clone()) } }
+    out
+}
+
+/// Whether a query starts at token `at`.
+priv fn begins_query(t: Vec<Token>, at: u64) -> bool {
+    for word in ["select", "with", "values", "insert", "update", "delete"] { if is_word(t, at, word) { return true } }
+    false
+}
+
+/// The tables a statement uses, wherever they are named, and the queries that `WITH` names.
+// `continue` goes on with the next word, and `break` leaves the inner loop.
+priv fn find_sources(t: Vec<Token>, scope: Vec<u64>) -> (Vec<Source>, Vec<Defined>) {
+    let sources: Vec<Source> = []
+    let defined: Vec<Defined> = []
+    let n = t.len()
+    for i in 0..n {
+        // `name AS (`, `name (a, b) AS (` and `name AS MATERIALIZED (`, always with a query inside.
+        if i > 0 && is_word(t, i, "as") {
+            let open = i + 1
+            while is_word(t, open, "not") || is_word(t, open, "materialized") { open += 1 }
+            if is_mark(t, open, "(") && begins_query(t, open + 1) {
+                let at = i - 1
+                let names: Vec<str> = []
+                if is_mark(t, at, ")") {
+                    while at > 0 && !is_mark(t, at, "(") { at -= 1 }
+                    names = names_in(t, at)
+                    if at > 0 { at -= 1 }
+                }
+                if is_name(t[at]) { defined.push(Defined { name: t[at].text.clone(), names, body: (open + 1, past_brackets(t, open)) }) }
+            }
+        }
+        let list = is_word(t, i, "from")
+        if !list && !is_word(t, i, "join") && !is_word(t, i, "update") && !is_word(t, i, "into") { continue }
+        let j = i + 1
+        while j < n {
+            while is_word(t, j, "only") || is_word(t, j, "lateral") { j += 1 }
+            if j >= n { break }
+            let source = Source { schema: "", name: "", alias: "", at: j, scope: scope[i] }
+            if is_mark(t, j, "(") {
+                // A subquery. The tables in it are found on their own.
+                let end = past_brackets(t, j)
+                source.body = .Some((j + 1, end))
+                j = end
+            } else if is_name(t[j]) {
+                source.name = t[j].text.clone()
+                j += 1
+                while is_mark(t, j, ".") && j + 1 < n && is_name(t[j + 1]) {
+                    source.schema = source.name.clone()
+                    source.name = t[j + 1].text.clone()
+                    j += 2
+                }
+                // After FROM and JOIN, a bracket means a function. After INTO it holds column names.
+                if (list || is_word(t, i, "join")) && is_mark(t, j, "(") {
+                    source.name = ""
+                    j = past_brackets(t, j)
+                }
+            } else {
+                break
+            }
+            if is_word(t, j, "as") { j += 1 }
+            if j < n && is_name(t[j]) && !(t[j].kind is .Word && ends_source(t[j].text)) {
+                source.alias = t[j].text.clone()
+                j += 1
+                if is_mark(t, j, "(") && !is_word(t, i, "into") {
+                    source.names = names_in(t, j)
+                    j = past_brackets(t, j)
+                }
+            }
+            sources.push(move source)
+            if !list || !is_mark(t, j, ",") { break }
+            j += 1
+        }
+    }
+    (sources, defined)
+}
+
+/// What the query calls a table: by its alias if it has one.
+priv fn called(s: Source) -> str { if s.alias.is_empty() { s.name.clone() } else { s.alias.clone() } }
+
+/// All that is known about a statement, so that the functions below need not pass on five things each.
+priv struct Reading {
+    tokens: Vec<Token>
+    scope: Vec<u64>
+    around: Vec<u64>
+    sources: Vec<Source>
+    defined: Vec<Defined>
+}
+
+priv fn read_statement(move tokens: Vec<Token>) -> Reading {
+    let (scope, around) = read_scopes(tokens)
+    let (sources, defined) = find_sources(tokens, scope)
+    Reading { tokens, scope, around, sources, defined }
+}
+
+/// `fields` with their first names replaced by `names`.
+priv fn renamed(fields: Vec<Field>, names: Vec<str>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in 0..std.num.max(fields.len(), names.len()) {
+        if i < names.len() { out.push(Field.new(names[i], if i < fields.len() { fields[i].kind } else { "" })) } else { out.push(fields[i].clone()) }
+    }
+    out
+}
+
+/// The columns of a table or subquery. `depth` counts how far this has gone into subqueries.
+// A `WITH RECURSIVE` query uses itself, so without a limit this could go on forever.
+priv fn columns_of(cat: Catalog, r: Reading, s: Source, depth: u64 = 0) -> Vec<Field> {
+    if depth > 8 { return [] }
+    if s.body is .Some((from, to)) { return renamed(columns_made(cat, r, from, to, depth), s.names) }
+    if s.schema.is_empty() {
+        for d in r.defined { if d.name == s.name && !s.name.is_empty() { return renamed(renamed(columns_made(cat, r, d.body.0, d.body.1, depth), d.names), s.names) } }
+    }
+    for o in cat.objects { if matches_source(o, s) { return renamed(o.fields, s.names) } }
+    renamed([], s.names)
+}
+
+/// The words that end the list after `SELECT`.
+priv fn ends_list(t: Vec<Token>, at: u64) -> bool {
+    if t[at].text == ";" { return true }
+    for word in ["from", "where", "group", "having", "window", "order", "limit", "offset", "fetch", "for", "into"] { if is_word(t, at, word) { return true } }
+    false
+}
+
+/// The columns that the query between the tokens `from` and `to` returns.
+priv fn columns_made(cat: Catalog, r: Reading, from: u64, to: u64, depth: u64) -> Vec<Field> {
+    let t = r.tokens
+    let out: Vec<Field> = []
+    if from >= t.len() { return out }
+    let scope = r.scope[from]
+    let i = from
+    if is_word(t, i, "values") {
+        // PostgreSQL calls them column1, column2 and so on.
+        if !is_mark(t, i + 1, "(") { return out }
+        let count: u64 = 1
+        for j in i + 2..past_brackets(t, i + 1) { if is_mark(t, j, ",") && r.scope[j] == r.scope[i + 2] { count += 1 } }
+        for n in 0..count { out.push(Field.new("column${n + 1}", "")) }
+        return out
+    }
+    // A SELECT returns what stands after it. The others return only what stands after RETURNING.
+    let start = if is_word(t, i, "select") || is_word(t, i, "with") { "select" } else { "returning" }
+    while i < to && i < t.len() && !(is_word(t, i, start) && r.scope[i] == scope) { i += 1 }
+    i += 1
+    if is_word(t, i, "all") { i += 1 }
+    if is_word(t, i, "distinct") {
+        i += 1
+        if is_word(t, i, "on") && is_mark(t, i + 1, "(") { i = past_brackets(t, i + 1) }
+    }
+    let first = i
+    while i <= to && i <= t.len() {
+        // An item ends at a comma, at the end of the list, or where another query begins.
+        let last = i == to || i == t.len() || (r.scope[i] != scope && is_mark(t, i, ")")) || (r.scope[i] == scope && ends_list(t, i)) || is_word(t, i, "union") || is_word(t, i, "intersect") || is_word(t, i, "except")
+        if last || (r.scope[i] == scope && is_mark(t, i, ",")) {
+            // The bracket that closes the subquery is not part of the item.
+            let end = if last && i == to && i > first && is_mark(t, i - 1, ")") && r.scope[i - 1] != scope { i - 1 } else { i }
+            if end > first { add_item(cat, r, first, end, scope, depth, mut out) }
+            first = i + 1
+        }
+        if last { break }
+        i += 1
+    }
+    out
+}
+
+/// Adds what one item of a `SELECT` list is called, such as `total` for `sum(x) AS total`.
+priv fn add_item(cat: Catalog, r: Reading, from: u64, to: u64, scope: u64, depth: u64, mut out: Vec<Field>) {
+    let t = r.tokens
+    let last = to - 1
+    if is_mark(t, last, "*") {
+        // `*` alone, or `c.*`.
+        let owner = if last >= from + 2 && is_mark(t, last - 1, ".") { t[last - 2].text.clone() } else { "" }
+        if owner.is_empty() && last != from { return }
+        for s in r.sources { if s.scope == scope && (owner.is_empty() || called(s) == owner) { for f in columns_of(cat, r, s, depth + 1) { out.push(f.clone()) } } }
+        return
+    }
+    // `a`, `t.a` and `s.t.a`, also when a type follows, as in `a::text`.
+    let j = from
+    while is_mark(t, j + 1, ".") && j + 2 < to { j += 2 }
+    let plain = is_name(t[j])
+    let ends = j + 1 == to
+    let cast = is_mark(t, j + 1, ":") && is_mark(t, j + 2, ":")
+    if to >= from + 2 && is_name(t[last]) && !ends && !is_mark(t, last - 1, ".") && !is_mark(t, last - 1, ":") {
+        // The last word is a name of its own, with or without AS. Some words end a value instead.
+        let named = is_word(t, last - 1, "as") || t[last].kind is .Quoted
+        if named || !(is_word(t, last, "null") || is_word(t, last, "end") || is_word(t, last, "true") || is_word(t, last, "false")) {
+            let kind = if plain && (j + 2 == to || (j + 3 == to && named)) { kind_of(cat, r, from, j, scope, depth) } else { "" }
+            out.push(Field.new(t[last].text, kind))
+            return
+        }
+    }
+    if plain && (ends || cast) { out.push(Field.new(t[j].text, if ends { kind_of(cat, r, from, j, scope, depth) } else { "" })) }
+    else if is_word(t, from, "case") { out.push(Field.new("case", "")) }
+    // `count(*)` is called `count`.
+    else if plain && is_mark(t, j + 1, "(") && past_brackets(t, j + 1) == to { out.push(Field.new(t[j].text, "")) }
+    else { out.push(Field.new("?column?", "")) }
+}
+
+/// The type of the column named by the tokens from `from` to `at`.
+priv fn kind_of(cat: Catalog, r: Reading, from: u64, at: u64, scope: u64, depth: u64) -> str {
+    let owner = if at >= from + 2 { r.tokens[at - 2].text.clone() } else { "" }
+    for s in r.sources {
+        if s.scope != scope || (!owner.is_empty() && called(s) != owner) { continue }
+        for f in columns_of(cat, r, s, depth + 1) { if f.name == r.tokens[at].text { return f.kind.clone() } }
+    }
+    ""
+}
+
+/// The table in the catalog that `s` stands for, if it is one.
+priv fn table_of(cat: Catalog, r: Reading, s: Source) -> Option<u64> {
+    if s.name.is_empty() { return .None }
+    if s.schema.is_empty() { for d in r.defined { if d.name == s.name { return .None } } }
+    for i in 0..cat.objects.len() { if matches_source(cat.objects[i], s) { return .Some(i) } }
+    .None
+}
+
+/// The conditions that join `a` with `b` along their foreign keys, in either direction.
+priv fn join_conditions(cat: Catalog, r: Reading, a: Source, b: Source) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = table_of(cat, r, a) else { return out }
+    let .Some(y) = table_of(cat, r, b) else { return out }
+    let one = cat.written(called(a))
+    let two = cat.written(called(b))
+    let (p, q) = (cat.objects[x].clone(), cat.objects[y].clone())
+    for l in cat.links {
+        for turned in [false, true] {
+            // A table that refers to itself would give the same condition twice.
+            if !(if turned { l.from == q.oid && l.to == p.oid } else { l.from == p.oid && l.to == q.oid }) { continue }
+            let parts: Vec<str> = []
+            for i in 0..l.columns.len() {
+                let (left, right) = if turned { (l.targets[i], l.columns[i]) } else { (l.columns[i], l.targets[i]) }
+                parts.push("$one.${cat.written(p.column(left) ?? "?")} = $two.${cat.written(q.column(right) ?? "?")}")
+            }
+            let text = std.text.join(parts, " AND ")
+            if !out.contains(text) { out.push(text) }
+        }
+    }
+    out
+}
