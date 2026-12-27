@@ -1,0 +1,79 @@
+/// Looks for a value in every table, for when you do not know where it is.
+///
+/// A [[Hunt]] first asks for the list of tables ([[HUNT_TABLES]]) and then goes through them, one query
+/// for each ([[hunt_sql]]). It is the screen that starts the next query when one is done. That way it can
+/// show how far it is and what it has found already, and `Ctrl-C` can end it between any two tables.
+namespace blood_pg
+
+pub struct HuntTable { pub schema: str, pub name: str, pub columns: Vec<str> }
+
+/// A column in which the value was found.
+pub struct Hit {
+    /// Counted as in `Hunt.tables`.
+    pub table: u64
+    pub column: str
+    /// In how many rows, and one of the values.
+    pub rows: str
+    pub sample: str
+}
+
+pub struct Hunt {
+    pub needle: str
+    pub tables: Vec<HuntTable> = []
+    /// How many tables are done.
+    pub at: u64 = 0
+    pub hits: Vec<Hit> = []
+    /// Tables that could not be read, with the reason.
+    pub skipped: Vec<(str, str)> = []
+    pub running: bool = true
+    /// The user wants it to end.
+    pub stop: bool = false
+}
+
+/// All tables with their columns, small ones first, so that something is found soon.
+// Partitions are left out, because their rows are also in the table they belong to. Binary data is not text,
+// so searching it would make no sense.
+pub const HUNT_TABLES: str = r#"
+SELECT n.nspname, c.relname, pg_catalog.json_agg(a.attname ORDER BY a.attnum)::text
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+WHERE c.relkind IN ('r', 'm', 'p') AND NOT c.relispartition AND a.attnum > 0 AND NOT a.attisdropped AND a.atttypid <> 'pg_catalog.bytea'::pg_catalog.regtype
+  AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+GROUP BY c.oid, n.nspname, c.relname, c.relpages ORDER BY c.relpages, n.nspname, c.relname"#
+
+pub fn read_hunt_tables(rows: Vec<Vec<Option<str>>>) -> Vec<HuntTable> {
+    let out: Vec<HuntTable> = []
+    for row in rows { out.push(HuntTable { schema: told_at(row, 0), name: told_at(row, 1), columns: texts_in(told_at(row, 2)) }) }
+    out
+}
+
+/// The condition that `value`, some SQL, is what is looked for. Text that begins with `=` must match as a
+/// whole, and any other may stand anywhere in it, in capitals or not.
+priv fn matches_needle(value: str, needle: str) -> str {
+    if needle.starts_with("=") && needle.len() > 1 { return "$value = ${literal(needle[1..].clone())}" }
+    "$value ILIKE ${literal("%${needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%")}"
+}
+
+/// Looks through one table, and returns for each column how many rows match, and an example.
+// `VALUES` turns the columns of a row into rows of their own, each with the name of its column. So PostgreSQL
+// reads the table only once, however many columns it has.
+pub fn hunt_sql(t: HuntTable, needle: str) -> str {
+    let cells: Vec<str> = []
+    for i in 0..t.columns.len() { cells.push("($i, r.${quoted(t.columns[i])}::text)") }
+    "SELECT v.n::text, pg_catalog.count(*)::text, pg_catalog.left(pg_catalog.min(v.x), 200)\nFROM ${quoted(t.schema)}.${quoted(t.name)} AS r CROSS JOIN LATERAL (VALUES ${std.text.join(cells, ", ")}) AS v(n, x)\nWHERE ${matches_needle("v.x", needle)}\nGROUP BY v.n ORDER BY v.n"
+}
+
+/// A query for the rows of one hit.
+pub fn hit_sql(h: Hunt, hit: Hit) -> str {
+    let t = h.tables[hit.table]
+    "SELECT * FROM ${quoted(t.schema)}.${quoted(t.name)}\nWHERE ${matches_needle("${quoted(hit.column)}::text", h.needle)}"
+}
+
+/// Takes the answer of the query for the table that is up.
+pub fn Hunt.take(mut h: Hunt, rows: Vec<Vec<Option<str>>>) {
+    if h.at >= h.tables.len() { return }
+    for row in rows {
+        let column = std.num.parse_u64(told_at(row, 0)) ?? 0
+        if column < h.tables[h.at].columns.len() { h.hits.push(Hit { table: h.at, column: h.tables[h.at].columns[column].clone(), rows: told_at(row, 1), sample: told_at(row, 2) }) }
+    }
+    h.at += 1
+}

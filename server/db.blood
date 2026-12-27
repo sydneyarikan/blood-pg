@@ -31,6 +31,10 @@ pub enum Job {
     Apply { steps: Vec<str> }
     /// Read what the catalog does not know about the columns of a table, for `goal`.
     Facts { table: u32, goal: FactsFor }
+    /// Read everything about one table.
+    Details { schema: str, name: str }
+    /// Run a query of our own, one of those that search all tables.
+    Probe(str)
     /// Read the column names of a CSV file that is to go into the table `schema.name`.
     Peek { path: str, schema: str, name: str }
     /// Send a CSV file to the `COPY` statement `sql`.
@@ -56,6 +60,10 @@ pub enum Aside {
     Stop(u32)
     /// Nobody is looking any more.
     Rest
+    /// Listen to exactly these channels, and tell what has arrived.
+    Hear(Vec<str>)
+    /// Send a message.
+    Notify { channel: str, text: str }
 }
 
 pub struct Relation {
@@ -116,6 +124,13 @@ pub enum Msg {
     /// One of the lists about the server.
     Watched { which: u64, result: ResultSet }
     WatchFailed(str)
+    /// New messages, and how many were lost because too many came at once.
+    Heard { list: Vec<Heard>, lost: u64 }
+    HearFailed(str)
+    /// The details of a table, or nothing if it is gone.
+    Detailed(Option<Details>)
+    /// The rows that a `Probe` returned.
+    Probed(Vec<Vec<Option<str>>>)
     /// Something to tell about cancelling another connection's query.
     Told { note: str, failed: bool }
     /// Nothing was written. `more` says whether the unread rows can still be read.
@@ -149,12 +164,6 @@ priv enum Cursor {
 
 // PostgreSQL describes itself in tables called `pg_catalog`. This is how the list is made.
 priv const TABLES_SQL: str = "SELECT n.nspname, c.relname, c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v','m','p','f') AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' ORDER BY n.nspname <> 'public', n.nspname, c.relname"
-
-/// The columns of a table, for `d` in the table list.
-pub fn describe_sql(r: Relation) -> str {
-    let name = literal("${quoted(r.schema)}.${quoted(r.name)}")
-    "SELECT a.attname AS column, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS nullable, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default, (SELECT string_agg(pg_catalog.pg_get_constraintdef(k.oid), '; ') FROM pg_catalog.pg_constraint k WHERE k.conrelid = a.attrelid AND a.attnum = ANY (k.conkey) AND k.contype <> 'n') AS constraints FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = $name::pg_catalog.regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
-}
 
 pub fn browse_sql(r: Relation) -> str { "SELECT * FROM ${quoted(r.schema)}.${quoted(r.name)}" }
 
@@ -407,6 +416,25 @@ priv fn apply_steps(mut c: pg.Conn, mut cursor: Cursor, steps: Vec<str>) -> Msg 
     }
 }
 
+/// Runs a query of our own. If it fails, a transaction that the user has open goes on as before.
+priv fn probe(mut c: pg.Conn, mut cursor: Cursor, sql: str) -> Msg needs { std.sys.Net, std.sys.Poll } {
+    let inside = false
+    try {
+        close_cursor(mut c, mut cursor)?
+        inside = !(c.tx_status() is .Idle)
+        if inside { let _ = c.simple_query("SAVEPOINT blood_pg_probe")? }
+        let rows: Vec<Vec<Option<str>>> = []
+        for result in c.simple_query(sql)? { rows = to_rows(result.rows) }
+        if inside { let _ = c.simple_query("RELEASE SAVEPOINT blood_pg_probe")? }
+        Msg.Probed(rows)
+    } catch {
+        e => {
+            if inside && !c.is_closed() { let _ = try c.simple_query("ROLLBACK TO SAVEPOINT blood_pg_probe; RELEASE SAVEPOINT blood_pg_probe") }
+            Msg.Failed(explain(e, "", std.u64.MAX))
+        }
+    }
+}
+
 /// Reads the first line of a CSV file.
 priv fn peek(path: str, schema: str, name: str) -> Msg needs { std.sys.Fs } {
     try {
@@ -486,6 +514,17 @@ priv fn do_job(mut c: pg.Conn, mut cursor: Cursor, job: Job, stop: std.sync.Atom
                 Msg.Failed(explain(e, "", std.u64.MAX))
             }
         },
+        .Details { schema, name } => try {
+            let results: Vec<Vec<Vec<Option<str>>>> = []
+            for result in c.simple_query(details_sql(schema, name))? { results.push(to_rows(result.rows)) }
+            .Detailed(read_details(schema, name, results))
+        } catch {
+            e => {
+                abandon(mut c, mut cursor)
+                Msg.Failed(explain(e, "", std.u64.MAX))
+            }
+        },
+        .Probe(sql) => probe(mut c, mut cursor, sql),
         .Peek { path, schema, name } => peek(path, schema, name),
         .Import { path, sql } => import(mut c, mut cursor, path, sql, stop),
         .Plan { sql, lead, run } => {
@@ -626,6 +665,27 @@ ORDER BY pg_catalog.pg_total_relation_size(c.oid) DESC NULLS LAST LIMIT 500"#,
 priv fn do_aside(mut c: pg.Conn, ask: Aside) -> Msg needs { std.sys.Net, std.sys.Poll } {
     match ask {
         .Rest => Msg.Told { note: "", failed: false },
+        .Hear(channels) => try {
+            // The question also makes the server send the messages that are waiting. It answers with the channels
+            // it listens to already, which are none after the connection was lost and opened again.
+            let time = ""
+            let known: Vec<str> = []
+            for result in c.simple_query("SELECT pg_catalog.to_char(pg_catalog.clock_timestamp(), 'HH24:MI:SS'), pg_catalog.array_to_json(ARRAY(SELECT pg_catalog.pg_listening_channels()))::text")? {
+                for row in to_rows(result.rows) {
+                    time = told_at(row, 0)
+                    known = texts_in(told_at(row, 1))
+                }
+            }
+            for name in channels { if !known.contains(name) { c.listen(name)? } }
+            for name in known { if !channels.contains(name) { c.unlisten(name)? } }
+            let list: Vec<Heard> = []
+            for n in c.drain_notifications() { list.push(Heard { time: time.clone(), channel: n.channel.clone(), text: n.payload.clone(), pid: n.pid }) }
+            Msg.Heard { list, lost: c.dropped_notifications() }
+        } catch { e => Msg.HearFailed(explain(e, "", std.u64.MAX)) },
+        .Notify { channel, text } => try {
+            c.notify(channel, text)?
+            Msg.Told { note: "Sent to $channel", failed: false }
+        } catch { e => Msg.Told { note: "Not sent: ${explain(e, "", std.u64.MAX)}", failed: true } },
         .Look(which) => try {
             let results = c.simple_query(WATCH_SQL[which])?
             Msg.Watched { which, result: ResultSet { title: "", columns: to_columns(results[0].fields), rows: to_rows(results[0].rows), more: false, tag: "", took_ns: 0 } }
@@ -642,7 +702,8 @@ priv fn do_aside(mut c: pg.Conn, ask: Aside) -> Msg needs { std.sys.Net, std.sys
     }
 }
 
-/// Reads the lists about the server, over a connection that is only open while someone looks.
+/// Does work that must not wait for the user's queries, over a connection that is only open while it is
+/// needed. Two of these run: one for the lists about the server, and one that listens to messages.
 pub fn serve_asides(config: pg.Config, asks: std.sync.Channel<Aside>, news: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys }
 {
@@ -654,7 +715,8 @@ pub fn serve_asides(config: pg.Config, asks: std.sync.Channel<Aside>, news: std.
         if first is .Rest { continue }
         let conn = pg.connect(own) catch {
             e => {
-                let _ = news.send(.WatchFailed(explain(e, "", std.u64.MAX)))
+                let why = explain(e, "", std.u64.MAX)
+                let _ = news.send(match first { .Hear(_) => .HearFailed(why), .Notify { .. } => .Told { note: "Not sent: $why", failed: true }, _ => .WatchFailed(why) })
                 let _ = waker.wake()
                 continue
             }
@@ -665,6 +727,8 @@ pub fn serve_asides(config: pg.Config, asks: std.sync.Channel<Aside>, news: std.
             if ask is .Rest { break }
             let _ = news.send(do_aside(mut conn, ask))
             let _ = waker.wake()
+            // Leave the next request in the queue. The loop outside takes it, with a new connection.
+            if conn.is_closed() { break }
             next = (try asks.recv()).ok()
         }
         conn.close()

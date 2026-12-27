@@ -1,0 +1,355 @@
+/// The panels for looking into a database: table details, the search through all tables, and messages.
+///
+/// They work like the other panels in `screen/panels.blood`: a function that opens it, one for its keys, and
+/// one that draws it. What they show comes from `details.blood` and `hunt.blood`.
+///
+/// Messages are what programs send each other through PostgreSQL with `NOTIFY`. To receive them, the names of
+/// some channels are in `App.channels`. [[keep_hearing]] then asks for new messages twice a second, over a
+/// connection of its own, also while the panel is closed.
+namespace blood_pg
+
+/// A message that arrived.
+pub struct Heard { pub time: str, pub channel: str, pub text: str, pub pid: u32 }
+
+/// The most messages that are kept.
+priv const HEARD_MOST: u64 = 1000
+
+/// Asks for the details of the table selected in the list.
+priv fn describe(mut a: App) {
+    if a.side_table.selected >= a.side.len() { return }
+    if a.side[a.side_table.selected] is .Table(i) {
+        let r = a.relations[i]
+        let schema = r.schema.clone()
+        let name = r.name.clone()
+        a.details_back = []
+        show_details(mut a, schema, name)
+    }
+}
+
+priv fn show_details(mut a: App, schema: str, name: str) {
+    if !free(mut a) { return }
+    say(mut a, "", false)
+    start(mut a, .Details { schema: schema.clone(), name: name.clone() })
+}
+
+/// Goes to the table with this number, if the catalog knows it.
+priv fn details_of(mut a: App, oid: u32) {
+    let .Some(o) = a.catalog.relation(oid) else {
+        say(mut a, "That table is not known. Press r in the table list to read the tables again.", true)
+        return
+    }
+    let schema = a.catalog.objects[o].schema.clone()
+    let name = a.catalog.objects[o].name.clone()
+    show_details(mut a, schema, name)
+}
+
+priv fn take_details(mut a: App, found: Option<Details>) {
+    match found {
+        .Some(d) => {
+            open_panel(mut a, .Details)
+            a.details = d.clone()
+        },
+        .None => say(mut a, "The table is gone. Press r to read the list again.", true),
+    }
+}
+
+priv fn details_key(mut a: App, ev: terminal.Event) -> bool {
+    let row = a.panel_table.selected
+    if hit(ev, terminal.KEY_ENTER) {
+        if row >= a.details.lines.len() { return true }
+        let leads = a.details.lines[row].leads
+        if leads == 0 {
+            say(mut a, "Enter works on foreign keys and on tables that refer to this one.", false)
+        } else if leads != a.details.oid && !a.busy {
+            let from = a.details.oid
+            if a.catalog.relation(leads) is .Some(_) { a.details_back.push(from) }
+            details_of(mut a, leads)
+        }
+    } else if hit(ev, 'b') || hit(ev, terminal.KEY_BACKSPACE) {
+        if a.busy { return true }
+        if (try a.details_back.pop()).ok() is .Some(oid) { details_of(mut a, oid) }
+    } else if hit(ev, 'c') {
+        if row < a.details.lines.len() {
+            let l = a.details.lines[row].clone()
+            a.copied = .Some(if l.kind is .Code { ("statements", a.details.create.clone()) } else { ("line", if l.name.is_empty() { l.text } else { "${l.name}  ${l.text}" }) })
+        }
+    } else if hit(ev, 'e') {
+        let sql = a.details.create.clone()
+        close_panel(mut a)
+        bring(mut a, sql)
+        say(mut a, "Nothing has run. These statements would make it again.", false)
+    } else if hit(ev, 'o') {
+        if !free(mut a) { return true }
+        let r = Relation { schema: a.details.schema.clone(), name: a.details.name.clone(), kind: "r" }
+        close_panel(mut a)
+        a.pane = .Results
+        run_query(mut a, browse_sql(r), "${r.schema}.${r.name}")
+    } else { return false }
+    true
+}
+
+/// Shows what was found last, or asks what to look for.
+priv fn open_hunt(mut a: App) { if a.hunt is .Some(_) { open_panel(mut a, .Hunt) } else { ask_hunt(mut a) } }
+
+priv fn ask_hunt(mut a: App) {
+    let text = match a.hunt { .Some(h) => h.needle.clone(), .None => "" }
+    a.ask = .Some(Ask { kind: .Hunt, label: "Search all tables for (=text for the whole value)", text })
+}
+
+priv fn begin_hunt(mut a: App, needle: str) {
+    if needle.is_empty() || needle == "=" || !free(mut a) { return }
+    if a.tx is .Broken {
+        say(mut a, "The transaction has failed. Run ROLLBACK first.", true)
+        return
+    }
+    a.hunt = .Some(Hunt { needle: needle.clone() })
+    open_panel(mut a, .Hunt)
+    say(mut a, "", false)
+    start(mut a, .Probe(HUNT_TABLES))
+}
+
+/// Whether a search is going on.
+pub fn hunting(a: App) -> bool { match a.hunt { .Some(h) => h.running, .None => false } }
+
+/// Takes the list of tables, or what was found in one of them.
+priv fn take_probe(mut a: App, rows: Vec<Vec<Option<str>>>) {
+    let .Some(h) = a.hunt.clone() else { return }
+    if h.tables.is_empty() { h.tables = read_hunt_tables(rows) } else { h.take(rows) }
+    a.hunt = .Some(h)
+}
+
+/// A table could not be read. The search goes on without it, unless it was the list that failed.
+priv fn skip_table(mut a: App, why: str) {
+    let .Some(h) = a.hunt.clone() else { return }
+    if h.stop { return }
+    // Without a connection, every other table would fail too.
+    if why.starts_with("Cannot reconnect") || why.contains("The connection was lost") { h.stop = true }
+    if h.at < h.tables.len() {
+        h.skipped.push(("${h.tables[h.at].schema}.${h.tables[h.at].name}", why.clone()))
+        h.at += 1
+    } else {
+        h.running = false
+        say(mut a, why, true)
+    }
+    a.hunt = .Some(h)
+}
+
+/// Starts the query for the next table, or ends the search. Called whenever a job is done.
+priv fn go_on_hunting(mut a: App) {
+    let .Some(h) = a.hunt.clone() else { return }
+    if !h.running { return }
+    if !h.stop && h.at < h.tables.len() && !(a.tx is .Broken) {
+        start(mut a, .Probe(hunt_sql(h.tables[h.at], h.needle)))
+        return
+    }
+    let ended = h.at < h.tables.len()
+    h.running = false
+    let count = "${h.hits.len()} ${if h.hits.len() == 1 { "column" } else { "columns" }}"
+    let missed = if h.skipped.is_empty() { "" } else { " ${h.skipped.len()} could not be read, the first because: ${h.skipped[0].0}: ${h.skipped[0].1.lines()[0]}" }
+    say(mut a, "Found in $count. ${if ended { "Stopped after ${h.at} of ${h.tables.len()} tables." } else { "Looked through ${h.tables.len()} tables." }}$missed", !h.skipped.is_empty())
+    a.hunt = .Some(h)
+}
+
+priv fn hunt_key(mut a: App, ev: terminal.Event) -> bool {
+    if hit(ev, 's') || hit(ev, '/') {
+        if free(mut a) { ask_hunt(mut a) }
+    } else if hit(ev, terminal.KEY_ENTER) {
+        let .Some(h) = a.hunt.clone() else { return true }
+        let row = a.panel_table.selected
+        if row >= h.hits.len() || !free(mut a) { return true }
+        let t = h.tables[h.hits[row].table].clone()
+        close_panel(mut a)
+        a.pane = .Results
+        run_query(mut a, hit_sql(h, h.hits[row]), "${t.schema}.${t.name}")
+    } else { return false }
+    true
+}
+
+/// Reads channel names such as `orders, jobs`.
+priv fn channel_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let name = part.trim()
+        if !name.is_empty() && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+priv fn open_messages(mut a: App) {
+    if a.panel is .Messages {
+        close_panel(mut a)
+        return
+    }
+    open_panel(mut a, .Messages)
+    a.unread = 0
+    if !a.heard.is_empty() { a.panel_table.select(a.heard.len() - 1, a.heard.len(), a.panel_rows) }
+    if a.channels.is_empty() { ask_channels(mut a) }
+}
+
+priv fn ask_channels(mut a: App) { a.ask = .Some(Ask { kind: .Channels, label: "Channels to listen to, with commas between them", text: std.text.join(a.channels, ", ") }) }
+
+priv fn choose_channels(mut a: App, text: str) {
+    a.channels = channel_names(text)
+    a.hear_problem = ""
+    a.hearing = false
+    a.heard_ns = 0
+    // Nothing to listen to, so the connection can be closed.
+    if a.channels.is_empty() { a.hears.push(.Rest) }
+    say(mut a, if a.channels.is_empty() { "Not listening any more." } else { "Listening to ${std.text.join(a.channels, ", ")}, also while this panel is closed." }, false)
+}
+
+/// Sends a message, written as `channel: text`.
+priv fn send_message(mut a: App, text: str) {
+    let at = text.find(":") ?? text.len()
+    let channel = text[..at].clone().trim()
+    if channel.is_empty() { return }
+    let body = if at < text.len() { text[at + 1..].clone().trim() } else { "" }
+    a.hears.push(.Notify { channel, text: body })
+}
+
+/// Asks for new messages when the last time is half a second ago. Called for every frame, like `keep_looking`.
+pub fn keep_hearing(mut a: App) {
+    if a.channels.is_empty() || a.hearing || a.pid == 0 { return }
+    // After a problem it tries again, but not so soon.
+    let pause: u64 = if a.hear_problem.is_empty() { 500_000_000 } else { 5_000_000_000 }
+    if a.heard_ns != 0 && a.now_ns < a.heard_ns + pause { return }
+    a.hearing = true
+    a.heard_ns = a.now_ns
+    a.hears.push(.Hear(a.channels.clone()))
+}
+
+priv fn take_heard(mut a: App, move list: Vec<Heard>, lost: u64) {
+    a.hearing = false
+    a.hear_problem = ""
+    if lost > a.lost { say(mut a, "${lost - a.lost} messages were lost, because too many came at once.", true) }
+    a.lost = lost
+    if list.is_empty() { return }
+    // If the last message was selected, stay at the end as new ones come in.
+    let at_end = a.panel_table.selected + 1 >= a.heard.len()
+    if !(a.panel is .Messages) { a.unread += list.len() }
+    for h in move list { a.heard.push(move h) }
+    if a.heard.len() > HEARD_MOST {
+        let gone = a.heard.len() - HEARD_MOST
+        a.heard = a.heard.slice(gone, a.heard.len())
+        if a.panel is .Messages && a.panel_table.selected >= gone { a.panel_table.selected -= gone }
+    }
+    if a.panel is .Messages && at_end { a.panel_table.select(a.heard.len() - 1, a.heard.len(), a.panel_rows) }
+}
+
+priv fn messages_key(mut a: App, ev: terminal.Event) -> bool {
+    let row = a.panel_table.selected
+    if hit(ev, 'l') {
+        ask_channels(mut a)
+    } else if hit(ev, 'n') {
+        if refuses(mut a) { return true }
+        a.ask = .Some(Ask { kind: .Notify, label: "Send, as channel: text", text: if a.channels.is_empty() { "" } else { "${a.channels[0]}: " } })
+    } else if hit(ev, 'x') {
+        a.heard = []
+    } else if hit(ev, 'c') {
+        if row < a.heard.len() { a.copied = .Some(("message", a.heard[row].text.clone())) }
+    } else { return false }
+    true
+}
+
+/// How many lines at the bottom show the whole text of the selected line.
+priv fn room_below(a: App) -> u64 { if a.panel_rows > 14 { 4 } else if a.panel_rows > 8 { 2 } else { 0 } }
+
+/// Draws `text` in the last lines of a panel.
+priv fn draw_below(text: str, below: u64, room: u64, mut v: tui.View<Msg>) {
+    if below < 2 { return }
+    let th = v.theme()
+    v.text("", width: .Fill, height: .Fill)
+    let lines = wrap(text, room)
+    for i in 0..std.num.min(lines.len(), below - 1) { v.text_untrusted(lines[i], width: .Fill, height: .fixed(1), foreground: th.quiet.foreground) }
+}
+
+priv fn draw_details(mut a: App, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let below = room_below(a)
+    let rows = std.num.max(a.panel_rows - below, 1)
+    let n = a.details.lines.len()
+    a.panel_table.clamp(n, rows)
+    let label: u64 = 4
+    for l in a.details.lines { if l.kind is .Item { label = std.num.max(label, std.num.min(ui.tokens.str_width_with(one_line(l.name), .Unicode), 32)) } }
+    let (first, end) = a.panel_table.visible_bounds(n, rows)
+    for i in first..end {
+        let l = a.details.lines[i]
+        let on = i == a.panel_table.selected
+        v.indexed(i) { v =>
+            v.row_keyed("d", width: .Fill, height: .fixed(1), gap: 2, clip: true, background: if on { th.selected } else { tui.Color {} }) { mut v =>
+                match l.kind {
+                    .Heading => v.text(l.text, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true),
+                    .Note => v.text_untrusted(one_line(l.text), width: .Fill, height: .fixed(1), foreground: th.quiet.foreground),
+                    .Code => draw_code([l.text.clone()], mut v),
+                    .Item => {
+                        v.text_untrusted("  ${one_line(l.name)}", width: .fixed(label.to_u16() + 2), height: .fixed(1), foreground: if l.leads != 0 { th.link.foreground } else { th.accent.foreground }, bold: on)
+                        v.text_untrusted(one_line(l.text), width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                    },
+                }
+            }
+            v.on_click(.PickPanel(i))
+        }
+    }
+    if a.panel_table.selected < n {
+        let l = a.details.lines[a.panel_table.selected]
+        // Only when it did not fit above.
+        if ui.tokens.str_width_with(l.text, .Unicode) + label + 4 > room { draw_below(l.text, below, room, mut v) }
+    }
+}
+
+priv fn draw_hunt(mut a: App, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let .Some(h) = a.hunt.clone() else { return }
+    let below = room_below(a)
+    let rows = std.num.max(a.panel_rows - below, 1)
+    a.panel_table.clamp(h.hits.len(), rows)
+    if h.hits.is_empty() { v.text(if h.running { "Nothing yet." } else if h.at < h.tables.len() { "Nothing in the tables searched so far." } else { "Not found. Text that begins with = must match the whole value." }, height: .fixed(1), foreground: th.quiet.foreground) }
+    let label: u64 = 4
+    for x in h.hits { label = std.num.max(label, std.num.min(ui.tokens.str_width_with("${h.tables[x.table].schema}.${h.tables[x.table].name}.${x.column}", .Unicode), std.num.max(room / 2, 4))) }
+    let (first, end) = a.panel_table.visible_bounds(h.hits.len(), rows)
+    for i in first..end {
+        let x = h.hits[i]
+        let t = h.tables[x.table]
+        let on = i == a.panel_table.selected
+        v.indexed(i) { v =>
+            v.row_keyed("h", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text_untrusted(one_line("${t.schema}.${t.name}.${x.column}"), width: .fixed(label.to_u16()), height: .fixed(1), cut: .Middle, foreground: th.accent.foreground, bold: on)
+                v.text("${x.rows} ${if x.rows == "1" { "row" } else { "rows" }}", width: .fixed(14), height: .fixed(1), align: .End, foreground: th.warn.foreground)
+                v.text_untrusted(one_line(x.sample), width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+            }
+            v.on_click(.PickPanel(i))
+        }
+    }
+    if a.panel_table.selected < h.hits.len() { draw_below(h.hits[a.panel_table.selected].sample, below, room, mut v) }
+}
+
+priv fn draw_messages(mut a: App, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let below = room_below(a)
+    let rows = std.num.max(a.panel_rows - below, 1)
+    a.panel_table.clamp(a.heard.len(), rows)
+    if !a.hear_problem.is_empty() {
+        v.text_untrusted(one_line(a.hear_problem), width: .Fill, height: .fixed(1), foreground: th.danger.foreground)
+        rows = std.num.max(rows, 2) - 1
+    }
+    if a.heard.is_empty() { v.text(if a.channels.is_empty() { "Press l and name the channels to listen to." } else { "No messages so far." }, height: .fixed(1), foreground: th.quiet.foreground) }
+    let label: u64 = 4
+    for h in a.heard { label = std.num.max(label, std.num.min(ui.tokens.str_width_with(one_line(h.channel), .Unicode), 24)) }
+    let (first, end) = a.panel_table.visible_bounds(a.heard.len(), rows)
+    for i in first..end {
+        let h = a.heard[i]
+        let on = i == a.panel_table.selected
+        v.indexed(i) { v =>
+            v.row_keyed("m", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text(h.time, width: .fixed(8), height: .fixed(1), foreground: th.quiet.foreground)
+                v.text_untrusted(one_line(h.channel), width: .fixed(label.to_u16()), height: .fixed(1), foreground: th.accent.foreground, bold: on)
+                v.text_untrusted(if h.text.is_empty() { "(no text)" } else { one_line(h.text) }, width: .Fill, height: .fixed(1), foreground: if h.text.is_empty() { th.faint.foreground } else { th.text.foreground })
+            }
+            v.on_click(.PickPanel(i))
+        }
+    }
+    if a.panel_table.selected < a.heard.len() {
+        let h = a.heard[a.panel_table.selected]
+        draw_below("${if h.text.is_empty() { "(no text)" } else { h.text.clone() }}  (from connection ${h.pid})", below, room, mut v)
+    }
+}

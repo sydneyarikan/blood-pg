@@ -9,7 +9,7 @@
 namespace blood_pg
 
 @derive(Copy, Eq, Show)
-pub enum Panel { None, Help, Queries, Plan, Json, Chart, Activity, Map, Change, Review, NewRow, Edits }
+pub enum Panel { None, Help, Queries, Plan, Json, Chart, Activity, Map, Change, Review, NewRow, Edits, Details, Hunt, Messages }
 
 /// Whether to run a query or explain it.
 @derive(Copy, Eq, Show)
@@ -30,6 +30,11 @@ pub enum AskKind {
     Import { schema: str, name: str }
     /// How many rows of test data for this table.
     Fill(u32)
+    /// What to look for in all tables.
+    Hunt
+    /// Which channels to listen to, and a message to send.
+    Channels
+    Notify
 }
 
 pub struct Ask { pub kind: AskKind, pub label: str, pub text: str }
@@ -50,7 +55,7 @@ pub fn asking(a: App) -> bool { a.ask is .Some(_) || a.confirm is .Some(_) || a.
 
 /// Whether a panel takes the whole height, and the editor is hidden meanwhile.
 // `is` with `|` tests for several cases at once.
-pub fn is_tall(p: Panel) -> bool { p is .Help | .Plan | .Activity | .Map }
+pub fn is_tall(p: Panel) -> bool { p is .Help | .Plan | .Activity | .Map | .Details | .Hunt | .Messages }
 
 pub fn open_panel(mut a: App, p: Panel) {
     close_panel(mut a)
@@ -161,6 +166,9 @@ priv fn answer(mut a: App, ask: Ask) {
             say(mut a, "", false)
             start(mut a, .Peek { path: ask.text.trim(), schema: schema.clone(), name: name.clone() })
         },
+        .Hunt => begin_hunt(mut a, ask.text.trim()),
+        .Channels => choose_channels(mut a, ask.text),
+        .Notify => send_message(mut a, ask.text),
         .Fill(table) => ask_fill(mut a, table, ask.text.trim()),
         .Keep => {
             let name = ask.text.trim()
@@ -398,6 +406,9 @@ priv fn map_key(mut a: App, ev: terminal.Event) -> bool {
             a.map_side = 1
             a.panel_table = tui.kit.TableState {}
         }
+    } else if hit(ev, 'd') {
+        a.details_back = []
+        details_of(mut a, chosen)
     } else if hit(ev, 'b') || hit(ev, terminal.KEY_BACKSPACE) {
         if (try a.map_back.pop()).ok() is .Some(table) {
             a.map_table = table
@@ -527,6 +538,9 @@ priv fn panel_count(a: App) -> u64 {
         .Map => map_list(a).len(),
         .Help => HELP.len(),
         .Edits => a.edits.len(),
+        .Details => a.details.lines.len(),
+        .Hunt => match a.hunt { .Some(h) => h.hits.len(), .None => 0 },
+        .Messages => a.heard.len(),
         .None | .Change | .Review | .NewRow | .Activity => 0,
     }
 }
@@ -546,6 +560,9 @@ priv fn panel_key(mut a: App, ev: terminal.Event) -> tui.Action {
         .Map => map_key(mut a, ev),
         .Activity => activity_key(mut a, ev),
         .Edits => edits_key(mut a, ev),
+        .Details => details_key(mut a, ev),
+        .Hunt => hunt_key(mut a, ev),
+        .Messages => messages_key(mut a, ev),
         _ => false,
     }
     if done { return .Redraw }

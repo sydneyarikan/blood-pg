@@ -67,7 +67,7 @@ priv fn absolute(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
 // `unsaved`, `copied`, `jobs` and so on, and this function then does it. That keeps `App` easy to
 // test: a test presses keys and looks at what was asked for.
 /// Hands over what the last event asked for.
-priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std.sync.Atomic<bool>, cancels: std.sync.Channel<u32>, asides: std.sync.Channel<Aside>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std.sync.Atomic<bool>, cancels: std.sync.Channel<u32>, asides: std.sync.Channel<Aside>, hears: std.sync.Channel<Aside>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     // `take` moves the list out and leaves an empty one behind, so nothing is done twice.
     for sql in std.mem.take(mut a.unsaved) {
         if history_path() is .Some(path) { a.history_problem = store_history(path, address, sql) ?? "" }
@@ -80,6 +80,7 @@ priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std
         say(mut a, if copy_out(text) { "Copied the $what" } else { "Sent the $what to the terminal's clipboard. If pasting gives nothing, install wl-clipboard or xclip." }, false)
     }
     for ask in move std.mem.take(mut a.asides) { let _ = asides.send(move ask) }
+    for ask in move std.mem.take(mut a.hears) { let _ = hears.send(move ask) }
     // `move` in a loop hands over each item, instead of only lending it.
     for job in move std.mem.take(mut a.jobs) {
         stop.store(false, .Release)
@@ -126,6 +127,8 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
     defer std.sync.Channel.release(cancels)
     let asides = std.sync.Channel.new<Aside>(0)
     defer std.sync.Channel.release(asides)
+    let hears = std.sync.Channel.new<Aside>(0)
+    defer std.sync.Channel.release(hears)
     let waker = wake.waker()
     let address = "${config.user}@${config.host}:${config.port}/${config.database}"
     // Fields that are not mentioned get the defaults written in the struct.
@@ -157,12 +160,13 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
     // `scope` is a block that can start tasks with `fork`, which then run at the same time as the
     // rest. The block only ends when all of them have, so no task is ever left behind.
     //
-    // There are three, each with a connection of its own: one runs the queries, one asks the server to
-    // cancel (the first is busy then), and one watches the server for F7.
+    // There are four, each with a connection of its own: one runs the queries, one asks the server to
+    // cancel (the first is busy then), one watches the server for F7, and one listens to messages.
     let status = scope {
         let worker = fork { serve(config, jobs, stop, news, waker) }
         let canceller = fork { serve_cancels(config, cancels, news, waker) }
         let watcher = fork { serve_asides(config, asides, news, waker) }
+        let listener = fork { serve_asides(config, hears, news, waker) }
         let status = tui.run(
             // `tui.run` is the loop of the screen. The three blocks in braces are functions given to it:
             // draw, handle a message from a background task, handle a key. The names before `=>` are their
@@ -171,22 +175,25 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
             { mut a, mut v =>
                 draw(mut a, mut v)
                 keep_looking(mut a)
+                keep_hearing(mut a)
                 for ask in move std.mem.take(mut a.asides) { let _ = asides.send(move ask) }
+                for ask in move std.mem.take(mut a.hears) { let _ = hears.send(move ask) }
             },
             { mut a, move msg =>
                 let action = update(mut a, move msg)
-                pass_on(mut a, address, jobs, stop, cancels, asides)
+                pass_on(mut a, address, jobs, stop, cancels, asides, hears)
                 action
             },
             { mut a, ev, raw =>
                 let action = on_event(mut a, ev, raw)
-                pass_on(mut a, address, jobs, stop, cancels, asides)
+                pass_on(mut a, address, jobs, stop, cancels, asides, hears)
                 action
             },
         )
         // The screen is gone. Closing the queues tells the tasks that nothing more will come.
         std.sync.Channel.close(cancels)
         std.sync.Channel.close(asides)
+        std.sync.Channel.close(hears)
         std.sync.Channel.close(jobs)
         if app.busy && app.fatal is .None {
             // Hanging up would leave the query running on the server, so stop it there first.
@@ -198,6 +205,7 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
         }
         std.tasks.Task.cancel(move canceller)
         std.tasks.Task.cancel(move watcher)
+        std.tasks.Task.cancel(move listener)
         status
     }
     if app.fatal is .Some(why) {

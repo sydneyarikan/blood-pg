@@ -1,0 +1,161 @@
+/// Everything about one table on one screen: its columns, indexes, constraints and triggers, what refers
+/// to it, and a `CREATE TABLE` statement that would make it again.
+///
+/// [[details_sql]] asks six questions at once, and [[read_details]] turns the answers into [[Details]]: a
+/// plain list of lines, each knowing how it should look and which table it leads to. A list of lines is
+/// easy to scroll, select and test. The keys and the drawing are in `explore_screen.blood`.
+namespace blood_pg
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Heading, Item, Code, Note }
+
+pub struct DetailLine {
+    pub kind: LineKind
+    /// The name in front, if it has one, and what is said about it.
+    pub name: str = ""
+    pub text: str
+    /// PostgreSQL's number for the table that this line leads to, or 0.
+    pub leads: u32 = 0
+}
+
+pub struct Details {
+    pub schema: str = ""
+    pub name: str = ""
+    pub oid: u32 = 0
+    pub lines: Vec<DetailLine> = []
+    /// The statements that make it again.
+    pub create: str = ""
+}
+
+/// Asks for all of it. Without the `n` rules, which PostgreSQL 18 has for each NOT NULL column.
+pub fn details_sql(schema: str, name: str) -> str {
+    let table = "${literal("${quoted(schema)}.${quoted(name)}")}::pg_catalog.regclass"
+    """
+SELECT c.oid::text, c.relkind::text, pg_catalog.pg_get_userbyid(c.relowner), c.relpersistence::text,
+  CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) END,
+  CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_catalog.pg_size_pretty(pg_catalog.pg_indexes_size(c.oid)) END,
+  CASE WHEN c.reltuples >= 0 AND c.relkind IN ('r', 'm') THEN c.reltuples::int8::text END, pg_catalog.obj_description(c.oid, 'pg_class'),
+  CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) END,
+  CASE WHEN c.relispartition THEN (SELECT i.inhparent::pg_catalog.regclass::text || ' ' || pg_catalog.pg_get_expr(c.relpartbound, c.oid) FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid LIMIT 1) END,
+  CASE WHEN c.relkind IN ('v', 'm') THEN pg_catalog.pg_get_viewdef(c.oid) END, c.relrowsecurity
+FROM pg_catalog.pg_class c WHERE c.oid = $table;
+SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, pg_catalog.pg_get_expr(d.adbin, d.adrelid), a.attidentity::text,
+  coalesce(pg_catalog.to_jsonb(a) ->> 'attgenerated', ''), pg_catalog.col_description(a.attrelid, a.attnum),
+  CASE WHEN a.attcollation <> t.typcollation THEN (SELECT pg_catalog.format('%I.%I', n.nspname, l.collname) FROM pg_catalog.pg_collation l JOIN pg_catalog.pg_namespace n ON n.oid = l.collnamespace WHERE l.oid = a.attcollation) END
+FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE a.attrelid = $table AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum;
+SELECT conname, contype::text, pg_catalog.pg_get_constraintdef(oid), confrelid::text FROM pg_catalog.pg_constraint
+WHERE conrelid = $table AND contype IN ('p', 'u', 'f', 'c', 'x') ORDER BY pg_catalog.array_position(ARRAY['p', 'u', 'f', 'c', 'x'], contype::text), conname;
+SELECT c.relname, pg_catalog.pg_get_indexdef(i.indexrelid), pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(i.indexrelid)), i.indisvalid, s.idx_scan::text,
+  EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conindid = i.indexrelid AND k.conrelid = i.indrelid AND k.contype IN ('p', 'u', 'x')), m.amname,
+  (SELECT pg_catalog.string_agg(pg_catalog.pg_get_indexdef(i.indexrelid, n, true), ', ' ORDER BY n) FROM pg_catalog.generate_series(1, i.indnkeyatts::int) n), i.indisunique, pg_catalog.pg_get_expr(i.indpred, i.indrelid)
+FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid JOIN pg_catalog.pg_am m ON m.oid = c.relam
+  LEFT JOIN pg_catalog.pg_stat_all_indexes s ON s.indexrelid = i.indexrelid
+WHERE i.indrelid = $table ORDER BY i.indisprimary DESC, c.relname;
+SELECT tgname, pg_catalog.pg_get_triggerdef(oid), tgenabled::text FROM pg_catalog.pg_trigger WHERE tgrelid = $table AND NOT tgisinternal ORDER BY tgname;
+SELECT conname, conrelid::text, conrelid::pg_catalog.regclass::text, pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint
+WHERE confrelid = $table AND contype = 'f' ORDER BY 3, 1
+"""
+}
+
+// A cell as a text, with NULL and cells that are missing altogether as an empty one.
+priv fn told_at(row: Vec<Option<str>>, i: u64) -> str { if i < row.len() { row[i].clone() ?? "" } else { "" } }
+
+priv fn kind_told(kind: str) -> str {
+    if kind == "v" { "view" } else if kind == "m" { "materialized view" } else if kind == "f" { "foreign table" } else if kind == "p" { "partitioned table" } else { "table" }
+}
+
+priv fn heading(mut lines: Vec<DetailLine>, text: str) { lines.push(DetailLine { kind: .Heading, text: text.clone() }) }
+
+priv fn add_line(mut lines: Vec<DetailLine>, name: str, text: str, leads: u32 = 0) { lines.push(DetailLine { kind: .Item, name: name.clone(), text: text.clone(), leads }) }
+
+/// What stands behind a column's name in `CREATE TABLE`.
+priv fn column_rule(row: Vec<Option<str>>) -> str {
+    let out = told_at(row, 1)
+    if !told_at(row, 7).is_empty() { out.push(" COLLATE ${told_at(row, 7)}") }
+    let fallback = told_at(row, 3)
+    let made = told_at(row, 5)
+    if told_at(row, 4) == "a" { out.push(" GENERATED ALWAYS AS IDENTITY") }
+    else if told_at(row, 4) == "d" { out.push(" GENERATED BY DEFAULT AS IDENTITY") }
+    else if !made.is_empty() { out.push(" GENERATED ALWAYS AS ($fallback) ${if made == "v" { "VIRTUAL" } else { "STORED" }}") }
+    else if !fallback.is_empty() { out.push(" DEFAULT $fallback") }
+    if told_at(row, 2) == "t" { out.push(" NOT NULL") }
+    out
+}
+
+/// Makes the list out of the six answers, or nothing if the table is gone.
+// `results[0]` answers the first question, `results[1]` the second, and so on.
+pub fn read_details(schema: str, name: str, results: Vec<Vec<Vec<Option<str>>>>) -> Option<Details> {
+    if results.len() != 6 || results[0].is_empty() { return .None }
+    let head = results[0][0].clone()
+    let kind = told_at(head, 1)
+    let is_view = kind == "v" || kind == "m"
+    let lines: Vec<DetailLine> = []
+    let about: Vec<str> = [kind_told(kind), "owned by ${told_at(head, 2)}"]
+    if !told_at(head, 6).is_empty() { about.push("about ${told_at(head, 6)} rows") }
+    if !told_at(head, 4).is_empty() { about.push("${told_at(head, 4)} of data") }
+    if !told_at(head, 5).is_empty() { about.push("${told_at(head, 5)} of indexes") }
+    lines.push(DetailLine { kind: .Note, text: std.text.join(about, " · ") })
+    if !told_at(head, 7).is_empty() { lines.push(DetailLine { kind: .Note, text: "“${told_at(head, 7)}”" }) }
+    if !told_at(head, 8).is_empty() { lines.push(DetailLine { kind: .Note, text: "divided by ${told_at(head, 8)}" }) }
+    if !told_at(head, 9).is_empty() { lines.push(DetailLine { kind: .Note, text: "a part of ${told_at(head, 9)}" }) }
+    if told_at(head, 11) == "t" { lines.push(DetailLine { kind: .Note, text: "has row security, so users may see only some of the rows" }) }
+
+    heading(mut lines, "Columns")
+    for row in results[1] {
+        let remark = told_at(row, 6)
+        add_line(mut lines, told_at(row, 0), "${column_rule(row)}${if remark.is_empty() { "" } else { "  “$remark”" }}")
+    }
+    if !results[3].is_empty() { heading(mut lines, "Indexes") }
+    for row in results[3] {
+        // `btree (a, b)`, where most of the full statement would only repeat names.
+        let text = "${if told_at(row, 8) == "t" { "unique " } else { "" }}${told_at(row, 6)} (${told_at(row, 7)})${if told_at(row, 9).is_empty() { "" } else { " where ${told_at(row, 9)}" }} · ${told_at(row, 2)}"
+        if !told_at(row, 4).is_empty() { text.push(" · used ${told_at(row, 4)} times") }
+        if told_at(row, 3) != "t" { text.push(" · NOT VALID, so it is not used") }
+        add_line(mut lines, told_at(row, 0), text)
+    }
+    if !results[2].is_empty() { heading(mut lines, "Constraints") }
+    for row in results[2] { add_line(mut lines, told_at(row, 0), told_at(row, 2), std.num.parse_u32(told_at(row, 3)) ?? 0) }
+    if !results[5].is_empty() { heading(mut lines, "Tables that refer to it") }
+    for row in results[5] { add_line(mut lines, told_at(row, 2), told_at(row, 3), std.num.parse_u32(told_at(row, 1)) ?? 0) }
+    if !results[4].is_empty() { heading(mut lines, "Triggers") }
+    for row in results[4] { add_line(mut lines, told_at(row, 0), "${told_at(row, 1)}${if told_at(row, 2) == "D" { " · switched off" } else { "" }}") }
+
+    let create = create_statements(schema, name, results)
+    heading(mut lines, if is_view { "The statement that makes it" } else { "The statements that make it, rebuilt from what PostgreSQL knows" })
+    for line in create.lines() { lines.push(DetailLine { kind: .Code, text: line.clone() }) }
+    .Some(Details { schema: schema.clone(), name: name.clone(), oid: std.num.parse_u32(told_at(head, 0)) ?? 0, lines, create })
+}
+
+/// `CREATE TABLE` or `CREATE VIEW`, with indexes, triggers and comments.
+priv fn create_statements(schema: str, name: str, results: Vec<Vec<Vec<Option<str>>>>) -> str {
+    let head = results[0][0].clone()
+    let kind = told_at(head, 1)
+    let place = "${quoted(schema)}.${quoted(name)}"
+    let out = ""
+    if kind == "v" || kind == "m" {
+        out.push("CREATE ${if kind == "m" { "MATERIALIZED " } else { "" }}VIEW $place AS\n${told_at(head, 10)}")
+        if !out.ends_with(";") { out.push(";") }
+    } else {
+        let parts: Vec<str> = []
+        for row in results[1] { parts.push("  ${quoted(told_at(row, 0))} ${column_rule(row)}") }
+        for row in results[2] { parts.push("  CONSTRAINT ${quoted(told_at(row, 0))} ${told_at(row, 2)}") }
+        out.push("CREATE ${if told_at(head, 3) == "u" { "UNLOGGED " } else { "" }}${if kind == "f" { "FOREIGN " } else { "" }}TABLE $place (\n${std.text.join(parts, ",\n")}\n)")
+        if !told_at(head, 8).is_empty() { out.push(" PARTITION BY ${told_at(head, 8)}") }
+        out.push(";")
+        // The parent table and the rule are one text here, such as `sales FOR VALUES IN (1)`.
+        let rule = told_at(head, 9)
+        let at = rule.find(" FOR VALUES") ?? rule.find(" DEFAULT") ?? rule.len()
+        if at < rule.len() { out.push("\nALTER TABLE ${rule[..at]} ATTACH PARTITION $place${rule[at..]};") }
+        if kind == "f" { out.push("\n-- The server and options of the foreign table are missing here.") }
+        // A `serial` column takes its numbers from a sequence, which must exist first.
+        if out.contains("nextval(") { out.push("\n-- The sequences behind nextval() have to exist first.") }
+    }
+    // Primary keys and the like bring their index with them.
+    for row in results[3] { if told_at(row, 5) != "t" { out.push("\n${told_at(row, 1)};") } }
+    for row in results[4] { out.push("\n${told_at(row, 1)};") }
+    let what = if kind == "v" { "VIEW" } else if kind == "m" { "MATERIALIZED VIEW" } else if kind == "f" { "FOREIGN TABLE" } else { "TABLE" }
+    if !told_at(head, 7).is_empty() { out.push("\nCOMMENT ON $what $place IS ${literal(told_at(head, 7))};") }
+    for row in results[1] { if !told_at(row, 6).is_empty() { out.push("\nCOMMENT ON COLUMN $place.${quoted(told_at(row, 0))} IS ${literal(told_at(row, 6))};") } }
+    out
+}

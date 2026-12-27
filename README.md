@@ -76,8 +76,8 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 
 | Where | Keys |
 |---|---|
-| Anywhere | `F2` history, `F3` kept queries, `F7` server activity, `F8` map of tables, `F9` databases, `Tab` next pane, `Ctrl-T`/`Ctrl-G`/`Ctrl-X` new/next/close tab, `Ctrl-C` cancel the query, `Ctrl-Q` quit |
-| Tables | `Enter` show rows or fold a schema, `d` columns, `a` add a row, `g` test data, `w` collected changes, `i` import CSV, `/` filter, `r` reload |
+| Anywhere | `F2` history, `F3` kept queries, `F7` server activity, `F8` map of tables, `F9` databases, `Ctrl-L` messages, `Tab` next pane, `Ctrl-T`/`Ctrl-G`/`Ctrl-X` new/next/close tab, `Ctrl-C` cancel the query, `Ctrl-Q` quit |
+| Tables | `Enter` show rows or fold a schema, `d` details, `s` search all tables, `a` add a row, `g` test data, `w` collected changes, `i` import CSV, `/` filter, `r` reload |
 | Editor | `F5` or `Ctrl-R` run the statement at the cursor, `F6` run everything, `F4` plan, `Ctrl-F` format, `Ctrl-S` keep the query, `Tab` accept a suggestion, `Ctrl-Space` ask for suggestions, `Ctrl-P`/`Ctrl-N` older/newer query, `Ctrl-Z` undo |
 | Results | `Enter` whole row, `f` follow a foreign key, `b` go back, `s` sort, `/` search, `c` copy, `e` change the cell, `a` add a row, `d` delete the row, `w` collected changes, `v` look into JSON, `p` chart, `x` export to a file |
 
@@ -92,6 +92,9 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 - **Export** writes CSV, JSON, Excel or Markdown, depending on how the file name ends. `Tab` goes through them.
 - **CSV import** adds rows to a table. The first line of the file must name its columns. If any line is wrong, no rows are added.
 - **Plan** runs the statement to measure it only if it is a single query that reads; anything else is only estimated. A `SELECT` that calls a function with side effects does run.
+- **Table details.** `d` on a table shows its columns, indexes, constraints and triggers, the tables that refer to it, and `CREATE` statements that would make it again. `Enter` on a foreign key goes to the other table. Rights, owners and row security rules are not part of the statements.
+- **Search all tables.** `s` in the table list looks for a text in every column of every table, small tables first. `=text` finds only whole values and respects capitals. It reads all tables completely, so it can take a while on a large database. `Ctrl-C` stops it and keeps what it has found.
+- **Messages.** `Ctrl-L` listens to channels and shows what programs send with `NOTIFY`, also while you do something else. PostgreSQL does not keep messages: those sent before you listen, or while the connection is lost, are never seen.
 - **Server activity** refreshes every two seconds over a connection of its own, and can cancel a query that is stuck.
 
 ## How it works
@@ -107,6 +110,7 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 | `server/` | talking to PostgreSQL in the background, understanding SQL text, and reading what a database contains |
 | `screen/` | the state of the main screen, its keys, panels and drawing. It never touches the network, so tests need no server |
 | `results/` | what can be done with a result: sorting, copying, CSV, JSON, Excel, plans, charts and the map |
+| `explore/` | looking into a database: table details, search and messages |
 | `writing/` | help with writing SQL: completion and formatting |
 | `storage/` | the files it keeps: saved connections, history and kept queries |
 

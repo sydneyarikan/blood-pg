@@ -1,0 +1,140 @@
+/// Tests for table details, the search through all tables, and messages.
+namespace blood_pg
+
+priv fn told(values: Vec<str>) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    // `-` stands for NULL here.
+    for v in values { out.push(if v == "-" { .None } else { .Some(v.clone()) }) }
+    out
+}
+
+/// The answers for a table `public.orders`.
+priv fn order_answers() -> Vec<Vec<Vec<Option<str>>>> {
+    [
+        [told(["20", "r", "shop", "p", "8 kB", "16 kB", "120", "What people buy", "-", "-", "-", "f"])],
+        [
+            told(["id", "bigint", "t", "-", "a", "", "-", "-"]),
+            told(["customer_id", "integer", "t", "-", "", "", "Who bought it", "-"]),
+            told(["Total", "numeric(9,2)", "f", "0", "", "", "-", "-"]),
+            told(["twice", "numeric", "f", "(\"Total\" * 2)", "", "s", "-", "-"]),
+        ],
+        [told(["orders_pkey", "p", "PRIMARY KEY (id)", "0"]), told(["buyer", "f", "FOREIGN KEY (customer_id) REFERENCES customers(id)", "10"])],
+        [
+            told(["orders_pkey", "CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)", "8 kB", "t", "4", "t", "btree", "id", "t", "-"]),
+            told(["by_buyer", "CREATE INDEX by_buyer ON public.orders USING btree (customer_id)", "8 kB", "t", "0", "f", "btree", "customer_id", "f", "-"]),
+        ],
+        [told(["stamp", "CREATE TRIGGER stamp BEFORE UPDATE ON public.orders FOR EACH ROW EXECUTE FUNCTION touch()", "D"])],
+        [told(["item_order", "30", "items", "FOREIGN KEY (order_id) REFERENCES orders(id)"])],
+    ]
+}
+
+test "details become lines, and statements that make the table again" {
+    let .Some(d) = read_details("public", "orders", order_answers()) else {
+        assert false
+        return
+    }
+    assert d.oid == 20 && d.lines[0].text == "table · owned by shop · about 120 rows · 8 kB of data · 16 kB of indexes"
+    let leads: Vec<u32> = []
+    for l in d.lines { if l.leads != 0 { leads.push(l.leads) } }
+    assert leads == [10, 30]
+    assert d.create == """
+CREATE TABLE "public"."orders" (
+  "id" bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
+  "customer_id" integer NOT NULL,
+  "Total" numeric(9,2) DEFAULT 0,
+  "twice" numeric GENERATED ALWAYS AS (("Total" * 2)) STORED,
+  CONSTRAINT "orders_pkey" PRIMARY KEY (id),
+  CONSTRAINT "buyer" FOREIGN KEY (customer_id) REFERENCES customers(id)
+);
+CREATE INDEX by_buyer ON public.orders USING btree (customer_id);
+CREATE TRIGGER stamp BEFORE UPDATE ON public.orders FOR EACH ROW EXECUTE FUNCTION touch();
+COMMENT ON TABLE "public"."orders" IS 'What people buy';
+COMMENT ON COLUMN "public"."orders"."customer_id" IS 'Who bought it';
+""".trim()
+    assert read_details("public", "gone", [[], [], [], [], [], []]) is .None
+}
+
+test "the details panel copies, and leads to other tables and back" {
+    let a = sample()
+    a.catalog = shop_catalog()
+    let _ = a.catalog.places.insert(10, 0)
+    let _ = a.catalog.places.insert(20, 1)
+    a.pane = .Tables
+    // The first line is the name of the schema.
+    a.side_table.selected = 1
+    let _ = press(mut a, 'd')
+    assert asked(a).starts_with("details ")
+    let _ = update(mut a, .Detailed(read_details("public", "orders", order_answers())))
+    let _ = update(mut a, .Idle(.None))
+    assert a.panel is .Details && screen(mut a, 100, 40).contains("Tables that refer to it")
+    for i in 0..a.details.lines.len() { if a.details.lines[i].leads == 10 { a.panel_table.selected = i } }
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked(a) == "details public.customers" && a.details_back == [20]
+    let _ = update(mut a, .Idle(.None))
+    let _ = press(mut a, 'b')
+    assert asked(a) == "details public.orders" && a.details_back.is_empty()
+    let _ = update(mut a, .Idle(.None))
+    let _ = press(mut a, 'e')
+    assert a.panel is .None && a.editor.text().starts_with("CREATE TABLE \"public\".\"orders\"")
+}
+
+test "what is searched for is quoted, and = asks for the whole value" {
+    let t = HuntTable { schema: "public", name: "Odd", columns: ["id", "a\"b"] }
+    assert hunt_sql(t, "it's 5%").contains("(VALUES (0, r.\"id\"::text), (1, r.\"a\"\"b\"::text)) AS v(n, x)\nWHERE v.x ILIKE '%it''s 5\\%%'") || hunt_sql(t, "it's 5%").contains("E'%it''s 5\\\\%%'")
+    assert hunt_sql(t, "=5").contains("WHERE v.x = '5'")
+}
+
+test "the search goes from table to table, over one that fails, until the end" {
+    let a = sample()
+    a.pane = .Tables
+    let _ = press(mut a, 's')
+    write(mut a, "ada")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked(a) == HUNT_TABLES && a.panel is .Hunt
+    let _ = update(mut a, .Probed([told(["public", "one", "[\"id\", \"name\"]"]), told(["public", "secret", "[\"x\"]"]), told(["public", "two", "[\"y\"]"])]))
+    let _ = update(mut a, .Idle(.None))
+    assert asked(a).contains("FROM \"public\".\"one\"")
+    let _ = update(mut a, .Probed([told(["1", "3", "Ada"])]))
+    let _ = update(mut a, .Idle(.None))
+    let _ = update(mut a, .Failed("permission denied"))
+    let _ = update(mut a, .Idle(.None))
+    assert asked(a).contains("FROM \"public\".\"two\"") && hunting(a)
+    let _ = update(mut a, .Probed([]))
+    let _ = update(mut a, .Idle(.None))
+    assert !hunting(a) && a.note.starts_with("Found in 1 column. Looked through 3 tables. 1 could not be read, the first because: public.secret: permission denied")
+    assert screen(mut a, 100, 40).contains("public.one.name")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked(a).starts_with("SELECT * FROM \"public\".\"one\"\nWHERE \"name\"::text ILIKE")
+}
+
+test "messages are asked for, kept and counted until they are seen" {
+    let a = sample()
+    a.pid = 7
+    a.now_ns = 10_000_000_000
+    keep_hearing(mut a)
+    assert a.hears.is_empty()
+    let _ = press(mut a, 'l', terminal.MOD_CTRL)
+    write(mut a, "orders, Jobs,, orders")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.channels == ["orders", "Jobs"]
+    keep_hearing(mut a)
+    keep_hearing(mut a)
+    assert a.hears.len() == 1
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    let _ = update(mut a, .Heard { list: [Heard { time: "10:00:00", channel: "orders", text: "new", pid: 9 }], lost: 0 })
+    assert a.unread == 1 && screen(mut a, 120, 40).contains("1 new message")
+    let _ = press(mut a, 'l', terminal.MOD_CTRL)
+    assert a.unread == 0 && screen(mut a, 120, 40).contains("10:00:00")
+    // Too soon, and then again. Drawing has set the clock, so it is set back here.
+    a.now_ns = 10_100_000_000
+    keep_hearing(mut a)
+    assert a.hears.len() == 1
+    a.now_ns = 10_600_000_000
+    keep_hearing(mut a)
+    assert a.hears.len() == 2
+    // Naming no channel ends it.
+    choose_channels(mut a, "")
+    a.now_ns += 600_000_000
+    keep_hearing(mut a)
+    assert a.hears.len() == 3 && a.hears[2] is .Rest
+}

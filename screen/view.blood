@@ -78,6 +78,7 @@ priv fn draw_header(a: App, wide: bool, mut v: tui.View<Msg>) {
     v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(PAD)) { v =>
         v.text("blood-pg", foreground: th.accent.foreground, bold: true)
         v.text_untrusted(a.place, width: .Fill, height: .fixed(1), foreground: th.text.foreground, cut: .Middle)
+        if a.unread > 0 { v.text("${a.unread} new ${if a.unread == 1 { "message" } else { "messages" }} (^L)", foreground: th.accent.foreground, bold: true) }
         if a.read_only { v.text("READ-ONLY", foreground: th.ok.foreground, bold: true) }
         match a.tx {
             .None => {},
@@ -397,7 +398,7 @@ priv fn draw_status(a: App, lines: u16, mut v: tui.View<Msg>) {
             v.text("Copy: c the cell, r the row, j the row as JSON, i the row as INSERT", width: .Fill, height: .fixed(1), foreground: th.accent.foreground)
         } else if a.busy && !a.failed {
             let passed = if a.now_ns > a.started_ns && a.started_ns > 0 { a.now_ns - a.started_ns } else { 0 }
-            let what = if a.cancelling { "Cancelling…" } else if a.pid == 0 { "Connecting…" } else { "${if a.exporting { "Exporting…" } else { "Running…" }} ${duration(passed)} (Ctrl-C cancels)" }
+            let what = if a.cancelling { "Cancelling…" } else if a.pid == 0 { "Connecting…" } else { "${if a.exporting { "Exporting…" } else if hunting(a) { "Searching…" } else { "Running…" }} ${duration(passed)} (Ctrl-C cancels)" }
             v.text(what, width: .Fill, height: .fixed(1), foreground: th.warn.foreground)
         } else {
             v.col(width: .Fill, height: .fixed(lines), clip: true) { v =>
@@ -430,7 +431,7 @@ priv fn hints(a: App) -> Vec<tui.kit.KeyHint> {
     }
     match a.pane {
         .Tables => [
-            tui.kit.KeyHint { key: "enter", label: "rows" }, tui.kit.KeyHint { key: "d", label: "columns" },
+            tui.kit.KeyHint { key: "enter", label: "rows" }, tui.kit.KeyHint { key: "d", label: "details" }, tui.kit.KeyHint { key: "s", label: "search all" },
             tui.kit.KeyHint { key: "/", label: "filter" }, tui.kit.KeyHint { key: "a", label: "add row" }, tui.kit.KeyHint { key: "g", label: "test data" }, tui.kit.KeyHint { key: "i", label: "import CSV" }, tui.kit.KeyHint { key: "r", label: "reload" },
             tui.kit.KeyHint { key: "F8", label: "map" }, tui.kit.KeyHint { key: "F9", label: "databases" }, tui.kit.KeyHint { key: "tab", label: "next pane" }, tui.kit.KeyHint { key: "F1", label: "all keys" },
         ],

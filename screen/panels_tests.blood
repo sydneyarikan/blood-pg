@@ -397,7 +397,7 @@ test "importing shows what will happen first" {
 
 test "every panel fits awkward sizes" {
     for size in [(200u16, 60u16), (80, 24), (40, 10), (20, 5), (3, 3), (1, 1)] {
-        for panel in [Panel.Help, Panel.Queries, Panel.Plan, Panel.Json, Panel.Chart, Panel.Activity, Panel.Map, Panel.Change, Panel.Review, Panel.NewRow, Panel.Edits] {
+        for panel in [Panel.Help, Panel.Queries, Panel.Plan, Panel.Json, Panel.Chart, Panel.Activity, Panel.Map, Panel.Change, Panel.Review, Panel.NewRow, Panel.Edits, Panel.Details, Panel.Hunt, Panel.Messages] {
             let a = with_orders()
             let _ = press(mut a, 't', terminal.MOD_CTRL)
             a.grid = orders_grid()
@@ -409,6 +409,10 @@ test "every panel fits awkward sizes" {
             a.map_table = 20
             a.edits = some_edits()
             a.form = .Some(order_form())
+            a.details = read_details("public", "orders", order_answers()) ?? Details {}
+            a.hunt = .Some(Hunt { needle: "x", tables: [HuntTable { schema: "public", name: "orders", columns: ["id"] }], at: 1, hits: [Hit { table: 0, column: "id", rows: "2", sample: "a\nb" }] })
+            a.heard = [Heard { time: "10:00:00", channel: "a", text: "", pid: 1 }]
+            a.hear_problem = "lost"
             if panel is .Review { a.review = .Some(some_edits()[0].clone()) }
             assert screen(mut a, size.0, size.1).rt.grid.cols == size.0.to_u64()
         }

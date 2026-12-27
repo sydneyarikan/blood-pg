@@ -5,8 +5,8 @@
 namespace blood_pg
 
 /// All keys, for F1. A line without a second part is a heading.
-// A list of 60 pairs. When a line is added, the number has to change too, or it does not compile.
-pub const HELP: [(str, str); 60] = [
+// A list of 72 pairs. When a line is added, the number has to change too, or it does not compile.
+pub const HELP: [(str, str); 72] = [
     ("Anywhere", ""),
     ("F1", "this list"),
     ("F2", "search the queries you ran before"),
@@ -16,6 +16,7 @@ pub const HELP: [(str, str); 60] = [
     ("F9", "the list of connections, to switch to another database"),
     ("Tab, Shift-Tab", "next or previous pane"),
     ("Ctrl-T, Ctrl-G, Ctrl-X", "new tab, next tab, close tab"),
+    ("Ctrl-L", "messages that programs send with NOTIFY"),
     ("Ctrl-C", "cancel the running query"),
     ("Ctrl-Q", "quit"),
     ("Editor", ""),
@@ -30,7 +31,8 @@ pub const HELP: [(str, str); 60] = [
     ("Ctrl-Z, Ctrl-Y", "undo, redo"),
     ("Tables", ""),
     ("Enter", "show the rows, or fold a schema"),
-    ("d", "show the columns"),
+    ("d", "everything about the table: indexes, constraints, triggers and more"),
+    ("s", "search all tables for a value"),
     ("i", "import a CSV file"),
     ("a", "add a row"),
     ("g", "write an INSERT that makes test data"),
@@ -58,6 +60,15 @@ pub const HELP: [(str, str); 60] = [
     ("In a JSON value", ""),
     ("Left, Right, Enter", "fold, unfold, either"),
     ("c", "copy the value"),
+    ("In the details of a table", ""),
+    ("Enter, b", "go to the table that a line names, and back"),
+    ("e", "put the CREATE statements into the editor"),
+    ("o", "show its rows"),
+    ("In messages", ""),
+    ("l", "choose the channels to listen to; none to stop"),
+    ("n", "send a message"),
+    ("x", "clear the list"),
+    ("c", "copy the message"),
     ("On the server screen", ""),
     ("1, 2, 3 or Tab", "queries, locks, table sizes"),
     ("c", "cancel the selected query"),
@@ -65,6 +76,7 @@ pub const HELP: [(str, str); 60] = [
     ("Arrows", "choose a table"),
     ("Enter", "put it in the middle"),
     ("b", "back to the one before"),
+    ("d", "everything about it"),
     ("o", "show its rows"),
     ("Esc or q", "close, here and in every other panel"),
 ]
@@ -78,11 +90,14 @@ priv fn panel_hints(a: App) -> Vec<tui.kit.KeyHint> {
         .Json => [hint("↑↓", "move"), hint("←→", "fold, unfold"), hint("c", "copy"), hint("esc", "close")],
         .Chart => [hint("←→", "other column"), hint("p", if a.chart_line { "bars" } else { "line" }), hint("↑↓", "scroll"), hint("esc", "close")],
         .Activity => if a.watch == 2 { [hint("1/2/3", "queries, locks, sizes"), hint("↑↓←→", "move"), hint("esc", "close")] } else { [hint("1/2/3", "queries, locks, sizes"), hint("↑↓←→", "move"), hint("c", "cancel this query"), hint("esc", "close")] },
-        .Map => [hint("↑↓←→", "choose"), hint("enter", "put in the middle"), hint("b", "back"), hint("o", "rows"), hint("esc", "close")],
+        .Map => [hint("↑↓←→", "choose"), hint("enter", "put in the middle"), hint("b", "back"), hint("d", "details"), hint("o", "rows"), hint("esc", "close")],
         .Change | .NewRow | .Review => if a.review is .Some(_) {
             if a.edits.is_empty() { [hint("y", "run it now"), hint("s", "collect it, to run several together"), hint("n", if a.panel is .Review { "never mind" } else { "go on editing" })] } else { [hint("s", "add it to the collected changes"), hint("n", if a.panel is .Review { "never mind" } else { "go on editing" })] }
         } else if a.panel is .Change { [hint("enter", "look at the change"), hint("alt-enter", "new line"), hint("^N", "NULL"), hint("esc", "never mind")] }
         else { [hint("type", "a value"), hint("↑↓", "column"), hint("←→", "next choice"), hint("^N", "NULL, empty, default"), hint("enter", "look at the INSERT"), hint("esc", "never mind")] },
+        .Details => [hint("↑↓", "move"), hint("enter", "go to that table"), hint("b", "back"), hint("o", "rows"), hint("c", "copy"), hint("e", "CREATE into the editor"), hint("esc", "close")],
+        .Hunt => [hint("↑↓", "move"), hint("enter", "show these rows"), hint("s", "search for something else"), hint(if hunting(a) { "^C" } else { "esc" }, if hunting(a) { "stop" } else { "close" })],
+        .Messages => [hint("l", "channels"), hint("n", "send"), hint("↑↓", "move"), hint("c", "copy"), hint("x", "clear"), hint("esc", "close")],
         .Edits => [hint("y", "make them all"), hint("d", "drop this one"), hint("x", "drop all"), hint("esc", "close")],
         _ => [hint("↑↓", "move"), hint("esc", "close")],
     }
@@ -122,11 +137,16 @@ priv fn draw_panel(mut a: App, width: u16, mut v: tui.View<Msg>) {
         .Review => "Delete a row",
         .NewRow => match a.form { .Some(f) => "New row in ${f.name}", .None => "New row" },
         .Edits => "Collected changes",
+        .Details => "${a.details.schema}.${a.details.name}",
+        .Hunt => match a.hunt { .Some(h) => "Search for “${h.needle}”", .None => "Search" },
+        .Messages => "Messages",
     }
     let side = match a.panel {
         .Queries => "${matching_queries(a).len()} of ${a.queries.len()}",
         .Plan => if a.plan.ran { "ran in ${milliseconds(a.plan.total)} · planned in ${milliseconds(a.plan.planning)}" } else { "estimated, in PostgreSQL's cost units" },
         .Chart => if a.grid.more || a.grid.cut || a.grid.total is .Some(_) { "the first ${a.grid.view.len()} rows" } else { "${a.grid.view.len()} rows" },
+        .Messages => if a.channels.is_empty() { "not listening" } else { "listening to ${std.text.join(a.channels, ", ")}" },
+        .Hunt => match a.hunt { .Some(h) => "${h.at} of ${h.tables.len()} tables", .None => "" },
         .Edits => "${counted(a.edits.len())}: all or none",
         .Activity => if a.watched[a.watch].columns.is_empty() { "reading…" } else { "${a.watched[a.watch].view.len()} · every 2 s" },
         _ => "",
@@ -139,7 +159,7 @@ priv fn draw_panel(mut a: App, width: u16, mut v: tui.View<Msg>) {
                 for i in 0..3u64 { v.text(["1 queries", "2 locks", "3 table sizes"][i], height: .fixed(1), foreground: if i == a.watch { th.accent.foreground } else { th.quiet.foreground }, bold: i == a.watch) }
             }
             v.text("", width: .Fill, height: .fixed(1))
-            v.text(side, height: .fixed(1), foreground: th.quiet.foreground)
+            v.text_untrusted(side, height: .fixed(1), foreground: th.quiet.foreground)
         }
         match a.panel {
             .Help => draw_help(mut a, mut v),
@@ -167,6 +187,9 @@ priv fn draw_panel(mut a: App, width: u16, mut v: tui.View<Msg>) {
             .Map => draw_paint(draw_map(a.catalog, a.map_table, a.map_side, a.panel_table.selected, room, a.panel_rows), mut v),
             .Change | .Review | .NewRow => if a.review is .Some(e) { draw_review(a, e, room, mut v) } else if a.panel is .Change { draw_change(mut a, room, mut v) } else { draw_row_form(mut a, mut v) },
             .Edits => draw_edits(mut a, room, mut v),
+            .Details => draw_details(mut a, room, mut v),
+            .Hunt => draw_hunt(mut a, room, mut v),
+            .Messages => draw_messages(mut a, room, mut v),
             .None => {},
         }
     }

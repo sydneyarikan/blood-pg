@@ -168,6 +168,21 @@ pub struct App {
     pub copied: Option<(str, str)> = .None
     pub query_change: Option<(str, Option<str>)> = .None
     pub asides: Vec<Aside> = []
+    /// The table whose details are shown, and the ones before it.
+    pub details: Details = Details {}
+    pub details_back: Vec<u32> = []
+    pub hunt: Option<Hunt> = .None
+    /// The channels to listen to, what has arrived, and how much of it was not seen yet.
+    pub channels: Vec<str> = []
+    pub heard: Vec<Heard> = []
+    pub unread: u64 = 0
+    pub hear_problem: str = ""
+    /// How many messages this connection has lost so far.
+    pub lost: u64 = 0
+    pub hearing: bool = false
+    pub heard_ns: u64 = 0
+    /// Work for the connection that listens.
+    pub hears: Vec<Aside> = []
     pub now_ns: u64 = 0
     pub side_rows: u64 = 1
     pub grid_rows: u64 = 1
@@ -251,7 +266,7 @@ priv fn cut_grids(mut a: App) {
 // Nothing is run here. The job goes into `a.jobs`, and `pass_on` in `main.blood` sends it off once the
 // key has been dealt with.
 priv fn start(mut a: App, move job: Job) {
-    if job is .Run { .. } | .Apply { .. } | .Import { .. } | .Plan { .. } { cut_grids(mut a) }
+    if job is .Run { .. } | .Apply { .. } | .Import { .. } | .Plan { .. } | .Probe(_) { cut_grids(mut a) }
     a.job_tab = a.tab
     a.busy = true
     a.started_ns = a.now_ns
@@ -681,6 +696,7 @@ priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
             a.grid.more = more
             say(mut a, why, true)
         },
+        .Failed(why) if hunting(a) => skip_table(mut a, why),
         .Failed(why) => {
             // The cursor is gone, so there is no next page either.
             a.grid.more = false
@@ -697,7 +713,7 @@ priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
             if a.stale && !(tx is .Broken) {
                 a.stale = false
                 start(mut a, .Tables)
-            }
+            } else { go_on_hunting(mut a) }
         },
         .CancelSent(problem) => {
             a.cancelling = false
@@ -753,6 +769,13 @@ priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
             .None => say(mut a, "PostgreSQL has no plan for this kind of statement.", true),
         },
         .Watched { which, result } => take_watched(mut a, which, move result),
+        .Detailed(found) => take_details(mut a, found),
+        .Probed(rows) => take_probe(mut a, rows),
+        .Heard { list, lost } => take_heard(mut a, move list, lost),
+        .HearFailed(why) => {
+            a.hearing = false
+            a.hear_problem = "$why. Messages sent meanwhile are missing."
+        },
         .WatchFailed(why) => {
             a.looking = false
             a.watch_problem = why
@@ -777,15 +800,6 @@ priv fn open_side(mut a: App) {
             if a.folded.contains(name) { let _ = a.folded.remove(name) } else { let _ = a.folded.insert(move name) }
             refresh_side(mut a)
         },
-    }
-}
-
-priv fn describe(mut a: App) {
-    if a.side_table.selected >= a.side.len() { return }
-    if a.side[a.side_table.selected] is .Table(i) {
-        let sql = describe_sql(a.relations[i])
-        let title = "columns of ${a.relations[i].schema}.${a.relations[i].name}"
-        run_query(mut a, sql, title)
     }
 }
 
@@ -842,6 +856,13 @@ pub fn come_back(mut a: App) {
     a.watched = []
     a.looking = false
     a.asides = []
+    a.hears = []
+    a.hearing = false
+    a.heard_ns = 0
+    if a.hunt.clone() is .Some(h) {
+        h.running = false
+        a.hunt = .Some(h)
+    }
     // The rows that were not read yet went with the old connection.
     cut_grids(mut a)
     say(mut a, "Connecting…", false)
@@ -886,6 +907,8 @@ priv fn side_key(mut a: App, ev: terminal.Event) -> tui.Action {
         open_side(mut a)
     } else if hit(ev, 'd') {
         describe(mut a)
+    } else if hit(ev, 's') {
+        open_hunt(mut a)
     } else if hit(ev, 'i') {
         ask_import(mut a)
     } else if hit(ev, 'a') {
@@ -1087,6 +1110,11 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
         if a.busy && !a.cancelling {
             a.cancel = true
             a.cancelling = true
+            if a.hunt.clone() is .Some(h) {
+                // Not only this table, but the whole search.
+                h.stop = true
+                a.hunt = .Some(h)
+            }
             say(mut a, "Cancelling…", false)
         } else if !a.busy {
             say(mut a, "Nothing is running. Ctrl-Q quits.", false)
@@ -1112,6 +1140,11 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
     if is_function_key(ev) || hit(ev, 'r', terminal.MOD_CTRL) {
         a.past_open = false
         return function_key(mut a, ev)
+    }
+    if hit(ev, 'l', terminal.MOD_CTRL) {
+        a.past_open = false
+        open_messages(mut a)
+        return .Redraw
     }
     if hit(ev, 't', terminal.MOD_CTRL) {
         new_tab(mut a)
