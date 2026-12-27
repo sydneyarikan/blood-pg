@@ -1,0 +1,464 @@
+/// The panels for changing rows: a cell, a new row, a deleted row, and the list of collected changes.
+///
+/// All of them end the same way. A panel makes an [[Edit]] and puts it into `App.review`, which shows
+/// its SQL. Then `y` runs it at once, or `s` collects it. Collected changes wait in `App.edits` until
+/// they run together. Either way [[apply]] sends them, and [[finish_apply]] shows the outcome.
+///
+/// Nothing touches the database before the user has seen the SQL and agreed.
+namespace blood_pg
+
+/// What a column of the new row gets.
+pub enum Entry {
+    /// It is not mentioned, so it gets its default.
+    Default
+    Null
+    Text(str)
+}
+
+/// A new row being filled in.
+pub struct RowForm {
+    pub table: u32
+    pub place: str
+    pub name: str
+    pub facts: Vec<ColumnFacts>
+    /// One for each of `facts`.
+    pub entries: Vec<Entry>
+    pub at: u64 = 0
+    /// What each column refers to, or an empty text.
+    pub leads: Vec<str> = []
+}
+
+/// A number of changes in words.
+pub fn counted(n: u64) -> str { if n == 1 { "1 change" } else { "$n changes" } }
+
+/// Whether the connection is read-only. If so, it says how to change that.
+priv fn refuses(mut a: App) -> bool {
+    if a.read_only { say(mut a, "This connection is read-only. Switch that off in the list of connections (F9, then w).", true) }
+    a.read_only
+}
+
+/// Opens the selected cell for changes, if it can be told which row of which table it is.
+priv fn begin_change(mut a: App) {
+    if refuses(mut a) || !free(mut a) { return }
+    let old = a.grid.cell()
+    match cell_edit(a.catalog, a.grid, old) {
+        .Err(why) => say(mut a, "$why.", true),
+        .Ok(e) => {
+            // If a change of this cell was collected already, go on from there.
+            if edit_of_row(a.edits, e) is .Some(i) {
+                let number = a.grid.columns[a.grid.column].number
+                match a.edits[i].kind {
+                    .Update(cells) => for c in cells { if c.number == number { old = c.new.clone() } },
+                    _ => {
+                        say(mut a, "This row is marked for deletion. Press d to keep it.", true)
+                        return
+                    },
+                }
+            }
+            open_panel(mut a, .Change)
+            a.change_null = old is .None
+            a.change_text = tui.TextInputState.multiline()
+            let _ = a.change_text.insert(old ?? "")
+            say(mut a, "", false)
+        },
+    }
+}
+
+priv fn change_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if code == terminal.KEY_ESCAPE {
+        close_panel(mut a)
+    } else if code == terminal.KEY_ENTER && (mods & (terminal.MOD_ALT | terminal.MOD_SHIFT)) != 0 {
+        let _ = a.change_text.insert("\n")
+        a.change_null = false
+    } else if code == terminal.KEY_ENTER {
+        let value: Option<str> = if a.change_null { .None } else { .Some(a.change_text.text()) }
+        match cell_edit(a.catalog, a.grid, value) {
+            .Err(why) => say(mut a, "$why.", true),
+            .Ok(e) => {
+                if value != a.grid.cell() {
+                    a.review = .Some(e.clone())
+                } else if edit_of_row(a.edits, e) is .Some(_) {
+                    // Back to what the server has, so the collected change is not needed any more.
+                    let edits = std.mem.take(mut a.edits)
+                    collect(mut edits, e)
+                    a.edits = move edits
+                    close_panel(mut a)
+                    say(mut a, "The cell keeps its value.", false)
+                } else { say(mut a, "It has that value already.", false) }
+            },
+        }
+    } else if hit(ev, 'n', terminal.MOD_CTRL) {
+        a.change_null = !a.change_null
+    } else {
+        let before = a.change_text.text()
+        let _ = a.change_text.handle_key(tui.KeyEvent { code, mods, kind })
+        // Typing something means it is not NULL.
+        if a.change_text.text() != before { a.change_null = false }
+    }
+    .Redraw
+}
+
+/// Shows the `DELETE` for the selected row, or keeps a row that was marked for deletion.
+priv fn begin_delete(mut a: App) {
+    if refuses(mut a) || !free(mut a) { return }
+    match row_edit(a.catalog, a.grid) {
+        .Err(why) => say(mut a, "$why.", true),
+        .Ok(e) => {
+            if edit_of_row(a.edits, e) is .Some(i) {
+                if a.edits[i].kind is .Delete {
+                    let _ = try a.edits.remove(i)
+                    say(mut a, "The row stays.", false)
+                    return
+                }
+            }
+            open_panel(mut a, .Review)
+            a.review = .Some(e.clone())
+            say(mut a, "", false)
+        },
+    }
+}
+
+/// The table to add rows to: in the results the one of the selected column, and else the one that is
+/// selected in the list.
+priv fn chosen_table(mut a: App) -> Option<u64> {
+    let found: Option<u64> = .None
+    if a.pane is .Results {
+        if a.grid.column < a.grid.columns.len() { found = a.catalog.relation(a.grid.columns[a.grid.column].table) }
+        if found is .None { say(mut a, "This column does not come straight from a table. Choose the table in the list on the left.", true) }
+    } else if a.side_table.selected < a.side.len() {
+        if a.side[a.side_table.selected] is .Table(i) {
+            found = a.catalog.named(a.relations[i].schema, a.relations[i].name)
+            if found is .None { say(mut a, "The columns are not known yet. Press r to read the tables again.", true) }
+        }
+    }
+    let .Some(o) = found else { return .None }
+    if !a.catalog.objects[o].detail.ends_with("table") {
+        let what = "${a.catalog.objects[o].name} is a ${a.catalog.objects[o].detail}; rows are added to tables."
+        say(mut a, what, true)
+        return .None
+    }
+    .Some(o)
+}
+
+/// Asks the server about the columns first. `take_facts` opens the form once it has answered.
+priv fn begin_row(mut a: App) {
+    if refuses(mut a) || !free(mut a) { return }
+    let .Some(o) = chosen_table(mut a) else { return }
+    say(mut a, "", false)
+    let table = a.catalog.objects[o].oid
+    start(mut a, .Facts { table, goal: .NewRow })
+}
+
+priv fn begin_fill(mut a: App) {
+    if refuses(mut a) || !free(mut a) { return }
+    let .Some(o) = chosen_table(mut a) else { return }
+    say(mut a, "", false)
+    a.ask = .Some(Ask { kind: .Fill(a.catalog.objects[o].oid), label: "How many rows of test data for ${a.catalog.objects[o].name}", text: "100" })
+}
+
+/// Takes the answer to the question above.
+priv fn ask_fill(mut a: App, table: u32, text: str) {
+    let count: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = count else {
+        say(mut a, "$text is not a number of rows.", true)
+        return
+    }
+    if n == 0 || n > 1_000_000 {
+        say(mut a, "Choose between 1 and 1000000 rows.", true)
+        return
+    }
+    if !free(mut a) { return }
+    start(mut a, .Facts { table, goal: .Fill(n) })
+}
+
+priv fn take_facts(mut a: App, table: u32, goal: FactsFor, facts: Vec<ColumnFacts>) {
+    let .Some(o) = a.catalog.relation(table) else { return }
+    if facts.is_empty() {
+        say(mut a, "The table is gone. Press r in the table list.", true)
+        return
+    }
+    let object = a.catalog.objects[o].clone()
+    match goal {
+        .Fill(count) => {
+            let sql = fill_sql(a.catalog, object, facts, count)
+            bring(mut a, sql)
+            a.panel = .None
+            say(mut a, "Nothing has run yet. Look at the values, change what you like, and press F5 to add the rows.", false)
+        },
+        .NewRow => {
+            let form = RowForm { table, place: full_name(object), name: object.name.clone(), facts: [], entries: [] }
+            for f in facts {
+                // PostgreSQL does not accept values for these.
+                if f.closed() { continue }
+                let lead = ""
+                for l in a.catalog.links {
+                    if l.from == table && l.columns.contains(f.number) { if a.catalog.relation(l.to) is .Some(to) { lead = a.catalog.objects[to].name.clone() } }
+                }
+                form.leads.push(lead)
+                form.facts.push(f.clone())
+                form.entries.push(.Default)
+            }
+            open_panel(mut a, .NewRow)
+            a.form = .Some(form)
+        },
+    }
+}
+
+/// The new row as an [[Edit]], or what is still missing.
+pub fn form_edit(f: RowForm) -> Result<Edit, str> {
+    let cells: Vec<(str, Option<str>)> = []
+    for i in 0..f.facts.len() {
+        let c = f.facts[i]
+        match f.entries[i] {
+            .Default => if c.needed && c.fallback.is_empty() && c.identity.is_empty() { return .Err("${c.name} needs a value") },
+            .Null => {
+                if c.needed { return .Err("${c.name} cannot be NULL") }
+                cells.push((c.name.clone(), .None))
+            },
+            .Text(text) => cells.push((c.name.clone(), .Some(text.clone()))),
+        }
+    }
+    .Ok(Edit { table: f.table, place: f.place.clone(), name: f.name.clone(), kind: .Insert(cells) })
+}
+
+/// What can be chosen for a column with the arrow keys.
+priv fn choices_of(c: ColumnFacts) -> Vec<str> { if !c.labels.is_empty() { c.labels.clone() } else if c.base == "bool" { ["true", "false"] } else { allowed(c.rules) } }
+
+priv fn row_form_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let .Some(f) = a.form.clone() else {
+        close_panel(mut a)
+        return .Redraw
+    }
+    let n = f.facts.len()
+    if code == terminal.KEY_ESCAPE {
+        close_panel(mut a)
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        match form_edit(f) {
+            .Ok(e) => {
+                say(mut a, "", false)
+                a.review = .Some(e.clone())
+            },
+            .Err(why) => say(mut a, "$why.", true),
+        }
+        return .Redraw
+    }
+    // Every column of this table may be worked out by PostgreSQL.
+    if n == 0 { return .None }
+    if code == terminal.KEY_DOWN || (code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) == 0) {
+        f.at = (f.at + 1) % n
+    } else if code == terminal.KEY_UP || code == terminal.KEY_TAB {
+        f.at = (f.at + n - 1) % n
+    } else if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT {
+        let choices = choices_of(f.facts[f.at])
+        if choices.is_empty() { return .None }
+        let now: Option<u64> = .None
+        if f.entries[f.at] is .Text(text) { for i in 0..choices.len() { if choices[i] == text { now = .Some(i) } } }
+        let count = choices.len()
+        let next = match now { .None => 0, .Some(i) => if code == terminal.KEY_RIGHT { (i + 1) % count } else { (i + count - 1) % count } }
+        f.entries[f.at] = .Text(choices[next].clone())
+    } else if hit(ev, 'n', terminal.MOD_CTRL) {
+        // Round and round: default, NULL, an empty text.
+        f.entries[f.at] = match f.entries[f.at] { .Default => .Null, .Null => .Text(""), .Text(_) => .Default }
+    } else {
+        let text = match f.entries[f.at] { .Text(t) => t.clone(), _ => "" }
+        // Nothing left to remove: back to the default.
+        if code == terminal.KEY_BACKSPACE && text.is_empty() { f.entries[f.at] = .Default }
+        else if edit_line(text, code, mods) is .Some(fresh) { f.entries[f.at] = .Text(fresh.clone()) }
+        else { return .None }
+    }
+    a.form = .Some(f)
+    .Redraw
+}
+
+/// Adds pasted text to the selected column.
+priv fn paste_form(mut a: App, text: str) {
+    let .Some(f) = a.form.clone() else { return }
+    if f.at >= f.entries.len() { return }
+    let before = match f.entries[f.at] { .Text(t) => t.clone(), _ => "" }
+    f.entries[f.at] = .Text("$before$text")
+    a.form = .Some(f)
+}
+
+/// The keys while the SQL of a change is on screen.
+priv fn review_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let .Key { code, kind, .. } = ev else { return .None }
+    let .Some(e) = a.review.clone() else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if code == 'y' {
+        if !a.edits.is_empty() {
+            // Running one of them on its own could change a row that the others expect to find as it was.
+            say(mut a, "There are collected changes. Press s to add this one, then w to make them all.", false)
+        } else if free(mut a) { apply(mut a, [e], false) }
+    } else if code == 's' {
+        let edits = std.mem.take(mut a.edits)
+        collect(mut edits, e)
+        a.edits = move edits
+        if a.panel is .Change && a.grid.column < a.grid.widths.len() {
+            // Make room for the new value, which the grid shows from now on.
+            let width = std.num.min(ui.tokens.str_width_with(one_line(a.change_text.text()), .Unicode), WIDEST).to_u16()
+            a.grid.widths[a.grid.column] = std.num.max(a.grid.widths[a.grid.column], width)
+        }
+        close_panel(mut a)
+        a.warned = false
+        let count = counted(a.edits.len())
+        say(mut a, "$count collected. Nothing is saved yet: w shows them, and makes them all.", false)
+    } else if code == 'n' || code == terminal.KEY_ESCAPE {
+        a.review = .None
+        if a.panel is .Review { close_panel(mut a) }
+    } else { return .None }
+    .Redraw
+}
+
+/// Sends changes to the server. `all` says that they are the collected ones.
+priv fn apply(mut a: App, edits: Vec<Edit>, all: bool) {
+    let steps: Vec<str> = []
+    for e in edits { steps.push(e.sql()) }
+    a.applying = edits.clone()
+    a.applying_all = all
+    // Not `close_panel`: the form for a new row is kept until the server has accepted it.
+    a.panel = .None
+    a.review = .None
+    say(mut a, "", false)
+    start(mut a, .Apply { steps })
+}
+
+/// The server has made the changes, and `rows` are the rows as they are now.
+priv fn finish_apply(mut a: App, rows: Vec<Vec<Option<str>>>) {
+    let edits = std.mem.take(mut a.applying)
+    if a.applying_all { a.edits = [] }
+    a.form = .None
+    let before = a.grid.rows.len()
+    let complete = show_applied(mut a.grid, a.catalog, edits, rows)
+    // New values can be wider than the ones the widths came from.
+    let widths = column_widths(a.grid.columns, rows_on_screen(a.grid))
+    for c in 0..widths.len() { if c < a.grid.widths.len() { a.grid.widths[c] = std.num.max(a.grid.widths[c], widths[c]) } }
+    a.grid.table.clamp(a.grid.view.len(), a.grid_rows)
+    if a.grid.view.is_empty() { a.record = false }
+    // Go to the new row, so that it can be seen.
+    if edits.len() == 1 && a.grid.rows.len() > before { a.grid.table.select(a.grid.view.len() - 1, a.grid.view.len(), a.grid_rows) }
+    let what = if edits.len() != 1 { "Made ${counted(edits.len())}" } else { match edits[0].kind { .Update(_) => "Changed 1 row", .Delete => "Deleted 1 row", .Insert(_) => "Added 1 row" } }
+    say(mut a, "$what${if a.tx is .Open { ". COMMIT keeps it, because a transaction is open" } else { "" }}${if complete { "" } else { ". Run the query again to see everything" }}", false)
+}
+
+/// The rows from the selected one on, which is where changes happen.
+priv fn rows_on_screen(g: Grid) -> Vec<Vec<Option<str>>> {
+    let out: Vec<Vec<Option<str>>> = []
+    let from = if g.table.selected > 100 { g.table.selected - 100 } else { 0 }
+    for i in from..std.num.min(from + 200, g.view.len()) { out.push(g.rows[g.view[i]].clone()) }
+    out
+}
+
+/// After a failure: shows the form for a new row again, with everything that was typed.
+priv fn reopen_form(mut a: App) {
+    if !a.applying.is_empty() && !a.applying_all && a.form is .Some(_) && a.panel is .None { a.panel = .NewRow }
+}
+
+priv fn open_edits(mut a: App) {
+    if a.edits.is_empty() {
+        say(mut a, "No changes are collected. Press s instead of y when you see the SQL of a change.", false)
+        return
+    }
+    open_panel(mut a, .Edits)
+}
+
+/// The keys in the list of collected changes.
+priv fn edits_key(mut a: App, ev: terminal.Event) -> bool {
+    let row = a.panel_table.selected
+    if hit(ev, 'y') {
+        if refuses(mut a) || !free(mut a) { return true }
+        let edits = a.edits.clone()
+        apply(mut a, edits, true)
+    } else if hit(ev, 'd') {
+        if row < a.edits.len() { let _ = try a.edits.remove(row) }
+        if a.edits.is_empty() { close_panel(mut a) }
+    } else if hit(ev, 'x') {
+        a.confirm = .Some(Confirm { kind: .DropEdits, text: "Throw away ${counted(a.edits.len())}? The database is not touched." })
+    } else { return false }
+    true
+}
+
+priv fn draw_change(mut a: App, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let name = if a.grid.column < a.grid.columns.len() { one_line(a.grid.columns[a.grid.column].name) } else { "" }
+    v.text_untrusted(if a.change_null { "$name is NULL. Type to give it a value." } else { "New value of $name:" }, width: .Fill, height: .fixed(1), foreground: if a.change_null { th.warn.foreground } else { th.quiet.foreground })
+    let height = std.num.max(a.panel_rows, 4) - 1
+    let inner = if room > 4 { room - 4 } else { 1 }
+    a.change_text.sync_scroll_with(inner.to_u16(), if height > 2 { (height - 2).to_u16() } else { 1 }, v.width_method)
+    tui.text_input_themed(mut v, "change", mut a.change_text, if a.change_null { "NULL" } else { "an empty text" }, tui.TextInputOptions { width: .Fill, height: .fixed(height.to_u16()), border: .Rounded, padding: .x(PAD), disabled: a.panel is .None })
+}
+
+/// Draws SQL in at most `fit` lines.
+priv fn draw_sql(sql: str, room: u64, fit: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let lines = wrap(sql, room)
+    for i in 0..std.num.min(lines.len(), fit) { v.text_untrusted(if i + 1 == fit && lines.len() > fit { "… and ${lines.len() - i} more lines" } else { lines[i].clone() }, width: .Fill, height: .fixed(1), foreground: th.text.foreground) }
+}
+
+priv fn draw_review(a: App, e: Edit, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.text(if a.edits.is_empty() { "This will run:" } else { "This joins the ${counted(a.edits.len())} already collected:" }, height: .fixed(1), foreground: th.warn.foreground, bold: true)
+    draw_sql(e.sql(), room, std.num.max(a.panel_rows, 2) - 1, mut v)
+}
+
+/// What stands in the form for a column that has no value of its own.
+priv fn default_text(c: ColumnFacts) -> str {
+    if !c.identity.is_empty() || c.fallback.contains("nextval(") { "numbered by itself" } else if !c.fallback.is_empty() { "default: ${one_line(c.fallback)}" } else if c.needed { "needs a value" } else { "NULL" }
+}
+
+priv fn draw_row_form(mut a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let .Some(f) = a.form.clone() else { return }
+    if f.facts.is_empty() { v.text("PostgreSQL fills in every column by itself.", height: .fixed(1), foreground: th.quiet.foreground) }
+    a.panel_table.select(f.at, f.facts.len(), a.panel_rows)
+    let label: u64 = 4
+    for c in f.facts { label = std.num.max(label, std.num.min(ui.tokens.str_width_with(one_line(c.name), .Unicode), 24)) }
+    let (first, end) = a.panel_table.visible_bounds(f.facts.len(), a.panel_rows)
+    for i in first..end {
+        let c = f.facts[i]
+        let on = i == f.at
+        let empty = c.needed && c.fallback.is_empty() && c.identity.is_empty()
+        let choices = choices_of(c)
+        let hint = if !f.leads[i].is_empty() { "${c.kind} → ${f.leads[i]}" } else if !choices.is_empty() { "←→ ${std.text.join(choices, ", ")}" } else { c.kind.clone() }
+        v.indexed(i) { v =>
+            v.row_keyed("n", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text_untrusted(one_line(c.name), width: .fixed(label.to_u16()), height: .fixed(1), foreground: th.accent.foreground, bold: on)
+                match f.entries[i] {
+                    .Text(text) => v.text_untrusted("${one_line(text)}${if on { "▏" } else if text.is_empty() { "an empty text" } else { "" }}", width: .Fill, height: .fixed(1), cut: .Left, foreground: th.text.foreground),
+                    .Null => v.text("NULL", width: .Fill, height: .fixed(1), foreground: th.warn.foreground, italic: true),
+                    .Default => v.text_untrusted("${if on { "▏" } else { "" }}${default_text(c)}", width: .Fill, height: .fixed(1), foreground: if empty { th.warn.foreground } else { th.faint.foreground }, italic: true),
+                }
+                v.text_untrusted(one_line(hint), height: .fixed(1), foreground: th.quiet.foreground)
+            }
+        }
+    }
+}
+
+priv fn draw_edits(mut a: App, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    // The lower part shows the SQL of the selected change.
+    let below = if a.panel_rows > 9 { a.panel_rows / 2 } else { 0 }
+    let rows = std.num.max(a.panel_rows - below, 1)
+    a.panel_table.clamp(a.edits.len(), rows)
+    let (first, end) = a.panel_table.visible_bounds(a.edits.len(), rows)
+    for i in first..end {
+        let on = i == a.panel_table.selected
+        let (what, pen) = match a.edits[i].kind { .Update(_) => ("change", th.warn), .Delete => ("delete", th.danger), .Insert(_) => ("add", th.ok) }
+        v.indexed(i) { v =>
+            v.row_keyed("e", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text(what, width: .fixed(6), height: .fixed(1), foreground: pen.foreground, bold: true)
+                v.text_untrusted(a.edits[i].told(), width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+            }
+            v.on_click(.PickPanel(i))
+        }
+    }
+    if below > 1 && a.panel_table.selected < a.edits.len() {
+        v.text("", width: .Fill, height: .Fill)
+        draw_sql(a.edits[a.panel_table.selected].sql(), room, below - 1, mut v)
+    }
+}

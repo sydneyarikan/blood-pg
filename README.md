@@ -77,15 +77,17 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 | Where | Keys |
 |---|---|
 | Anywhere | `F2` history, `F3` kept queries, `F7` server activity, `F8` map of tables, `F9` databases, `Tab` next pane, `Ctrl-T`/`Ctrl-G`/`Ctrl-X` new/next/close tab, `Ctrl-C` cancel the query, `Ctrl-Q` quit |
-| Tables | `Enter` show rows or fold a schema, `d` columns, `i` import CSV, `/` filter, `r` reload |
+| Tables | `Enter` show rows or fold a schema, `d` columns, `a` add a row, `g` test data, `w` collected changes, `i` import CSV, `/` filter, `r` reload |
 | Editor | `F5` or `Ctrl-R` run the statement at the cursor, `F6` run everything, `F4` plan, `Ctrl-S` keep the query, `Tab` accept a suggestion, `Ctrl-Space` ask for suggestions, `Ctrl-P`/`Ctrl-N` older/newer query, `Ctrl-Z` undo |
-| Results | `Enter` whole row, `f` follow a foreign key, `b` go back, `s` sort, `/` search, `c` copy, `e` change the cell, `v` look into JSON, `p` chart, `x` export to CSV |
+| Results | `Enter` whole row, `f` follow a foreign key, `b` go back, `s` sort, `/` search, `c` copy, `e` change the cell, `a` add a row, `d` delete the row, `w` collected changes, `v` look into JSON, `p` chart, `x` export to CSV |
 
 ## What it can do
 
 - **Blanks.** `{{name}}` in a query is asked for when you run it, and inserted as a quoted value. Kept queries are most useful with these.
 - **Sorting and searching** happen here when all rows are on screen, and otherwise by asking the server again.
-- **Changing a cell** first shows the exact `UPDATE`. The result must come straight from a table and include its primary key. If someone else changed the cell meanwhile, nothing is changed.
+- **Changing rows.** `e` changes a cell, `a` adds a row and `d` deletes one. You always see the exact SQL first, and `y` runs it. The result must come straight from a table and include its primary key. If someone else changed the cell meanwhile, nothing is changed.
+- **Several changes together.** Press `s` instead of `y` to collect a change. The grid shows collected values in yellow and rows to be deleted in red. `w` lists them, and `y` there makes all of them in one transaction: if one fails, none is made. They are kept only while the program runs.
+- **Test data.** `g` on a table writes an `INSERT` for as many rows as you like into the editor, and runs nothing. It follows foreign keys, enums and simple rules, and picks values that suit the column names. Look at it, change it, and press `F5`. Rows that would repeat something unique are left out.
 - **CSV import** adds rows to a table. The first line of the file must name its columns. If any line is wrong, no rows are added.
 - **Plan** runs the statement to measure it only if it is a single query that reads; anything else is only estimated. A `SELECT` that calls a function with side effects does run.
 - **Server activity** refreshes every two seconds over a connection of its own, and can cancel a query that is stuck.
@@ -98,10 +100,11 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 |---|---|
 | `connect/` | the list of connections, and finding containers and compose files |
 | `copies/` | snapshots, backups, restoring, and comparing two databases |
+| `editing/` | changing, adding and deleting rows, collected changes, and test data |
 | `redis_db/` | the Redis screen, and talking to Redis |
 | `server/` | talking to PostgreSQL in the background, understanding SQL text, and reading what a database contains |
 | `screen/` | the state of the main screen, its keys, panels, completion and drawing. It never touches the network, so tests need no server |
-| `results/` | what can be done with a result: sorting, copying, changing, CSV, JSON, plans, charts and the map |
+| `results/` | what can be done with a result: sorting, copying, CSV, JSON, plans, charts and the map |
 | `storage/` | the files it keeps: saved connections, history and kept queries |
 
 ## Completion

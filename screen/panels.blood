@@ -9,7 +9,7 @@
 namespace blood_pg
 
 @derive(Copy, Eq, Show)
-pub enum Panel { None, Help, Queries, Plan, Json, Chart, Activity, Map, Change }
+pub enum Panel { None, Help, Queries, Plan, Json, Chart, Activity, Map, Change, Review, NewRow, Edits }
 
 /// Whether to run a query or explain it.
 @derive(Copy, Eq, Show)
@@ -28,6 +28,8 @@ pub enum AskKind {
     Rows
     /// A CSV file for this table.
     Import { schema: str, name: str }
+    /// How many rows of test data for this table.
+    Fill(u32)
 }
 
 pub struct Ask { pub kind: AskKind, pub label: str, pub text: str }
@@ -37,19 +39,11 @@ pub enum ConfirmKind {
     Forget(str)
     Import { path: str, sql: str }
     Stop(u32)
+    /// Throw away all collected changes.
+    DropEdits
 }
 
 pub struct Confirm { pub kind: ConfirmKind, pub text: str }
-
-/// A cell being changed: `row` counts as in `Grid.rows`.
-pub struct Change {
-    pub row: u64
-    pub column: u64
-    pub tab: u64
-    pub null: bool = false
-    /// The statement to look at before it runs, once the new value is ready.
-    pub sql: str = ""
-}
 
 /// Whether the bottom line waits for an answer.
 pub fn asking(a: App) -> bool { a.ask is .Some(_) || a.confirm is .Some(_) || a.copying }
@@ -67,7 +61,8 @@ pub fn open_panel(mut a: App, p: Panel) {
 
 pub fn close_panel(mut a: App) {
     if a.panel is .Activity { a.asides.push(.Rest) }
-    if a.panel is .Change { a.change = .None }
+    if a.panel is .NewRow { a.form = .None }
+    a.review = .None
     a.panel = .None
 }
 
@@ -122,10 +117,7 @@ priv fn ask_blank(mut a: App) {
 }
 
 priv fn ask_import(mut a: App) {
-    if a.read_only {
-        say(mut a, "This connection is read-only. Switch that off in the list of connections (F9, then w).", true)
-        return
-    }
+    if refuses(mut a) { return }
     if a.side_table.selected >= a.side.len() { return }
     if a.side[a.side_table.selected] is .Table(i) {
         let r = a.relations[i]
@@ -169,6 +161,7 @@ priv fn answer(mut a: App, ask: Ask) {
             say(mut a, "", false)
             start(mut a, .Peek { path: ask.text.trim(), schema: schema.clone(), name: name.clone() })
         },
+        .Fill(table) => ask_fill(mut a, table, ask.text.trim()),
         .Keep => {
             let name = ask.text.trim()
             if name.is_empty() { return }
@@ -206,6 +199,11 @@ priv fn agree(mut a: App, kind: ConfirmKind) {
             start(mut a, .Import { path: path.clone(), sql: sql.clone() })
         },
         .Stop(pid) => a.asides.push(.Stop(pid)),
+        .DropEdits => {
+            a.edits = []
+            if a.panel is .Edits { close_panel(mut a) }
+            say(mut a, "Threw the collected changes away. The database was not touched.", false)
+        },
     }
 }
 
@@ -267,6 +265,8 @@ priv fn cell_key(mut a: App, ev: terminal.Event) -> bool {
         open_json(mut a)
     } else if hit(ev, 'e') {
         begin_change(mut a)
+    } else if hit(ev, 'd') {
+        begin_delete(mut a)
     } else {
         return false
     }
@@ -526,7 +526,8 @@ priv fn panel_count(a: App) -> u64 {
         .Chart => if a.chart_line { 1 } else if a.grid.view.len() > a.panel_rows { a.grid.view.len() - a.panel_rows + 1 } else { 1 },
         .Map => map_list(a).len(),
         .Help => HELP.len(),
-        .None | .Change | .Activity => 0,
+        .Edits => a.edits.len(),
+        .None | .Change | .Review | .NewRow | .Activity => 0,
     }
 }
 
@@ -544,6 +545,7 @@ priv fn panel_key(mut a: App, ev: terminal.Event) -> tui.Action {
         .Chart => chart_key(mut a, ev),
         .Map => map_key(mut a, ev),
         .Activity => activity_key(mut a, ev),
+        .Edits => edits_key(mut a, ev),
         _ => false,
     }
     if done { return .Redraw }
@@ -571,93 +573,4 @@ priv fn pick_panel(mut a: App, row: u64) {
     let count = panel_count(a)
     a.panel_table.select(row, count, a.panel_rows)
     if again && a.panel is .Queries { take_query(mut a, row) }
-}
-
-/// Opens the selected cell for changes, if it can be told which row of which table it is.
-// Changing a cell has three steps, and only the last one touches the database: type the new value,
-// look at the SQL, and say `y`. `change_sql` in `grid.blood` writes that SQL and refuses if it is not
-// certain which row is meant.
-priv fn begin_change(mut a: App) {
-    if a.read_only {
-        say(mut a, "This connection is read-only. Switch that off in the list of connections (F9, then w).", true)
-        return
-    }
-    if !free(mut a) { return }
-    if change_sql(a.catalog, a.grid, .None) is .Err(why) {
-        say(mut a, "$why.", true)
-        return
-    }
-    let old = a.grid.cell()
-    open_panel(mut a, .Change)
-    a.change = .Some(Change { row: a.grid.at() ?? 0, column: a.grid.column, tab: a.tab, null: old is .None })
-    a.change_text = tui.TextInputState.multiline()
-    let _ = a.change_text.insert(old ?? "")
-    say(mut a, "", false)
-}
-
-priv fn change_key(mut a: App, ev: terminal.Event) -> tui.Action {
-    let .Key { code, mods, kind, .. } = ev else { return .None }
-    let .Some(c) = a.change.clone() else {
-        close_panel(mut a)
-        return .Redraw
-    }
-    if kind == terminal.KEY_RELEASE { return .None }
-    if !c.sql.is_empty() {
-        if code == 'y' && !a.busy && !a.cancelling {
-            a.panel = .None
-            say(mut a, "", false)
-            start(mut a, .Change { sql: c.sql.clone() })
-        } else if code == 'n' || code == terminal.KEY_ESCAPE {
-            c.sql = ""
-            a.change = .Some(c)
-        }
-        return .Redraw
-    }
-    if code == terminal.KEY_ESCAPE {
-        close_panel(mut a)
-    } else if code == terminal.KEY_ENTER && (mods & (terminal.MOD_ALT | terminal.MOD_SHIFT)) != 0 {
-        let _ = a.change_text.insert("\n")
-        c.null = false
-        a.change = .Some(c)
-    } else if code == terminal.KEY_ENTER {
-        let value: Option<str> = if c.null { .None } else { .Some(a.change_text.text()) }
-        if value == a.grid.cell() {
-            say(mut a, "It has that value already.", false)
-            return .Redraw
-        }
-        match change_sql(a.catalog, a.grid, value) {
-            .Ok(sql) => {
-                c.sql = sql.clone()
-                a.change = .Some(c)
-            },
-            .Err(why) => say(mut a, "$why.", true),
-        }
-    } else if hit(ev, 'n', terminal.MOD_CTRL) {
-        c.null = !c.null
-        a.change = .Some(c)
-    } else {
-        let before = a.change_text.text()
-        let _ = a.change_text.handle_key(tui.KeyEvent { code, mods, kind })
-        // Typing something means it is not NULL.
-        if c.null && a.change_text.text() != before {
-            c.null = false
-            a.change = .Some(c)
-        }
-    }
-    .Redraw
-}
-
-/// Shows the cell as the server now has it.
-priv fn finish_change(mut a: App, value: Vec<Option<str>>) {
-    let .Some(c) = std.mem.replace(mut a.change, .None) else { return }
-    if value.is_empty() {
-        say(mut a, "Nothing was changed: the row is gone, or someone else has changed it. Run the query again to see.", true)
-        return
-    }
-    if c.row < a.grid.rows.len() && c.column < a.grid.columns.len() {
-        a.grid.rows[c.row][c.column] = value[0].clone()
-        let widths = column_widths(a.grid.columns, [a.grid.rows[c.row].clone()])
-        a.grid.widths[c.column] = std.num.max(a.grid.widths[c.column], widths[c.column])
-    }
-    say(mut a, if a.tx is .Open { "Changed 1 row. COMMIT keeps it, because a transaction is open." } else { "Changed 1 row" }, false)
 }

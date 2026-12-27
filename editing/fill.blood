@@ -1,0 +1,311 @@
+/// Facts about the columns of one table, and test data made from them.
+///
+/// [[facts_sql]] asks for what the catalog does not hold: defaults, the values an enum allows, rules
+/// (`CHECK`), and what must be unique. [[read_facts]] turns the answer into [[ColumnFacts]]. Both the
+/// form for a new row and [[fill_sql]] use them.
+///
+/// `fill_sql` does not make up any values itself. It writes one `INSERT` that lets PostgreSQL make
+/// them, so a hundred thousand rows never travel over the network. You can also read and change the
+/// statement before it runs.
+namespace blood_pg
+
+pub struct ColumnFacts {
+    pub number: u64
+    pub name: str
+    /// The type as SQL writes it, such as `character varying(20)`.
+    pub kind: str
+    /// The short name of the type itself, such as `varchar`. For a domain, of the type below it.
+    pub base: str
+    /// Whether it must have a value.
+    pub needed: bool = false
+    pub fallback: str = ""
+    /// `a` for GENERATED ALWAYS AS IDENTITY, `d` for BY DEFAULT.
+    pub identity: str = ""
+    /// Whether PostgreSQL works it out from other columns.
+    pub computed: bool = false
+    /// The values of an enum.
+    pub labels: Vec<str> = []
+    /// The most characters, or digits, and how many of the digits are after the point. 0 if unlimited.
+    pub size: u64 = 0
+    pub scale: u64 = 0
+    /// Whether it must be unique by itself, or together with others.
+    pub unique: bool = false
+    pub unique_with: bool = false
+    pub rules: str = ""
+}
+
+/// Whether PostgreSQL refuses a value for it.
+pub fn ColumnFacts.closed(c: ColumnFacts) -> bool { c.computed || c.identity == "a" }
+
+/// Asks for all of that, one row for each column. `oid` is PostgreSQL's number for the table.
+// `to_jsonb(a) ->> 'attgenerated'` instead of `a.attgenerated`, because PostgreSQL before 12 has no such
+// column, and naming it would be an error there.
+pub fn facts_sql(oid: u32) -> str {
+    """
+SELECT a.attnum::text, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), b.typname, a.attnotnull OR t.typnotnull,
+  coalesce(pg_catalog.pg_get_expr(d.adbin, d.adrelid), t.typdefault, ''), a.attidentity::text, coalesce(pg_catalog.to_jsonb(a) ->> 'attgenerated', '') <> '',
+  (SELECT pg_catalog.json_agg(e.enumlabel ORDER BY e.enumsortorder)::text FROM pg_catalog.pg_enum e WHERE e.enumtypid = b.oid),
+  CASE WHEN m.mod < 4 THEN 0 WHEN b.typname IN ('varchar', 'bpchar') THEN m.mod - 4 WHEN b.typname = 'numeric' THEN ((m.mod - 4) >> 16) & 65535 ELSE 0 END::text,
+  CASE WHEN m.mod >= 4 AND b.typname = 'numeric' AND (m.mod - 4) & 2047 < 1000 THEN (m.mod - 4) & 2047 ELSE 0 END::text,
+  EXISTS (SELECT FROM pg_catalog.pg_index i WHERE i.indrelid = a.attrelid AND i.indisunique AND i.indnkeyatts = 1 AND i.indkey[0] = a.attnum),
+  EXISTS (SELECT FROM pg_catalog.pg_index i WHERE i.indrelid = a.attrelid AND i.indisunique AND i.indnkeyatts > 1 AND a.attnum = ANY (i.indkey)),
+  coalesce((SELECT pg_catalog.string_agg(pg_catalog.pg_get_constraintdef(c.oid), E'\\n' ORDER BY c.conname) FROM pg_catalog.pg_constraint c
+    WHERE c.contype = 'c' AND (c.contypid = t.oid OR (c.conrelid = a.attrelid AND a.attnum = ANY (c.conkey)))), '')
+FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+  JOIN pg_catalog.pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
+  CROSS JOIN LATERAL (SELECT CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END AS mod) m
+  LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE a.attrelid = $oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum
+"""
+}
+
+/// The texts in a JSON list.
+priv fn texts_in(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if read_json(json) is .Some(lines) { for i in 1..lines.len() { out.push(lines[i].text.clone()) } }
+    out
+}
+
+priv fn text_at(row: Vec<Option<str>>, i: u64) -> str { row[i].clone() ?? "" }
+
+priv fn yes_at(row: Vec<Option<str>>, i: u64) -> bool { row[i] == .Some("t") }
+
+pub fn read_facts(rows: Vec<Vec<Option<str>>>) -> Vec<ColumnFacts> {
+    let out: Vec<ColumnFacts> = []
+    for row in rows {
+        if row.len() != 14 { continue }
+        out.push(ColumnFacts {
+            number: std.num.parse_u64(text_at(row, 0)) ?? 0, name: text_at(row, 1), kind: text_at(row, 2), base: text_at(row, 3), needed: yes_at(row, 4), fallback: text_at(row, 5),
+            identity: text_at(row, 6), computed: yes_at(row, 7), labels: texts_in(text_at(row, 8)), size: std.num.parse_u64(text_at(row, 9)) ?? 0, scale: std.num.parse_u64(text_at(row, 10)) ?? 0,
+            unique: yes_at(row, 11), unique_with: yes_at(row, 12), rules: text_at(row, 13),
+        })
+    }
+    out
+}
+
+/// The texts in quotes in a rule such as `CHECK ((status = ANY (ARRAY['new'::text, 'paid'::text])))`.
+priv fn allowed(rules: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // Any other shape of rule could mean anything, for example that these are forbidden.
+    if !rules.contains("= ANY") || rules.contains("\n") || rules.contains(" OR ") || rules.contains(" AND ") || rules.contains("NOT ") { return out }
+    let i: u64 = 0
+    while i < rules.len() {
+        if rules.byte(i) != '\'' {
+            i += 1
+            continue
+        }
+        let end = quote_end(rules, i, false)
+        if end < i + 2 { break }
+        let inside = rules[i + 1..end - 1].clone()
+        out.push(inside.replace("''", "'"))
+        i = end
+    }
+    out
+}
+
+/// The whole number that comes after `sign` in a rule, such as 5 in `CHECK ((stars <= 5))`.
+priv fn bound(rules: str, sign: str) -> Option<i64> {
+    for part in rules.split(" $sign ") {
+        // The first part is what stands before the sign.
+        if rules.starts_with(part) { continue }
+        let digits = ""
+        for c in part.chars() {
+            if c == '(' && digits.is_empty() { continue }
+            if (c >= '0' && c <= '9') || (c == '-' && digits.is_empty()) { std.text.push_scalar(mut digits, c) } else { break }
+        }
+        let found: Option<i64> = try std.num.parse_i64(digits)
+        return found
+    }
+    .None
+}
+
+/// SQL that picks one of `choices` at random.
+priv fn one_of(choices: Vec<str>, cast: str = "") -> str {
+    let list: Vec<str> = []
+    for c in choices { list.push(literal(c)) }
+    "(ARRAY[${std.text.join(list, ", ")}]$cast)[1 + floor(random() * ${choices.len()})::int]"
+}
+
+/// Whether one of `words` is in `name`.
+priv fn speaks_of(name: str, words: Vec<str>) -> bool {
+    for w in words { if name.contains(w) { return true } }
+    false
+}
+
+/// SQL for a text that suits a column of this name.
+priv fn made_text(table: str, column: str) -> str {
+    let first = one_of(["Ada", "Ben", "Clara", "David", "Emma", "Farid", "Grace", "Hugo", "Ines", "Jonas", "Kira", "Liam", "Maya", "Noah", "Olga", "Priya"])
+    let last = one_of(["Adams", "Brown", "Costa", "Dubois", "Evans", "Fischer", "Garcia", "Haddad", "Ito", "Jensen", "Kaya", "Lopez", "Meyer", "Novak", "Okafor", "Silva"])
+    let thing = "${one_of(["Blue", "Small", "Quiet", "Golden", "Rapid", "Wooden", "Bright", "Classic"])} || ' ' || ${one_of(["lamp", "table", "river", "garden", "engine", "window", "bottle", "mountain"])}"
+    if speaks_of(column, ["email", "e_mail"]) { return "'user' || n.i || '.' || substr(md5(random()::text), 1, 6) || '@example.com'" }
+    if speaks_of(column, ["first_name", "firstname", "given_name"]) { return first }
+    if speaks_of(column, ["last_name", "lastname", "surname", "family_name"]) { return last }
+    if speaks_of(column, ["user_name", "username", "login", "nickname"]) { return "'user_' || substr(md5(random()::text), 1, 8)" }
+    if speaks_of(column, ["full_name", "contact_name", "author", "customer_name"]) || (column == "name" && speaks_of(table, ["user", "customer", "person", "people", "employee", "member", "contact", "author"])) { return "$first || ' ' || $last" }
+    if speaks_of(column, ["phone", "mobile"]) { return "'+1 555 ' || lpad(floor(random() * 10000)::text, 4, '0')" }
+    if speaks_of(column, ["city", "town"]) { return one_of(["Amsterdam", "Berlin", "Cairo", "Dublin", "Istanbul", "Lagos", "Lima", "Madrid", "Osaka", "Toronto"]) }
+    if speaks_of(column, ["country"]) { return one_of(["Brazil", "Canada", "Egypt", "France", "Germany", "India", "Japan", "Kenya", "Spain", "Turkey"]) }
+    if speaks_of(column, ["street", "address"]) { return "(1 + floor(random() * 200)::int) || ' ' || ${one_of(["Main Street", "Oak Avenue", "Hill Road", "Park Lane", "Station Road"])}" }
+    if speaks_of(column, ["postal", "zip", "postcode"]) { return "lpad(floor(random() * 100000)::text, 5, '0')" }
+    if speaks_of(column, ["url", "website", "link"]) { return "'https://example.com/' || substr(md5(random()::text), 1, 8)" }
+    if speaks_of(column, ["currency"]) { return one_of(["EUR", "USD", "GBP", "JPY"]) }
+    if speaks_of(column, ["color", "colour"]) { return one_of(["red", "green", "blue", "black", "white"]) }
+    if speaks_of(column, ["code", "sku", "slug", "token", "hash", "key"]) { return "substr(md5(random()::text), 1, 10)" }
+    if speaks_of(column, ["description", "comment", "note", "body", "bio", "content", "message", "text"]) {
+        return one_of(["Works as expected.", "Please have a look at this.", "Nothing special to report.", "Arrived a day early.", "To be checked again next week."])
+    }
+    thing
+}
+
+/// SQL for a value of this column, or nothing when it is better left to its default or to NULL.
+priv fn made_value(table: Object, c: ColumnFacts) -> Option<str> {
+    if c.closed() || !c.identity.is_empty() { return .None }
+    let name = c.name.lower()
+    let choices = allowed(c.rules)
+    let spread = !c.fallback.is_empty() && !c.fallback.contains("nextval(") && !c.fallback.contains("uuid")
+    // An enum needs a cast, because the texts in the list are not yet of its type.
+    if !c.labels.is_empty() && (c.fallback.is_empty() || spread) { return .Some(one_of(c.labels, "::${c.kind}[]")) }
+    if !choices.is_empty() { return .Some(one_of(choices)) }
+    let b = c.base
+    let is_time = b == "date" || b == "timestamp" || b == "timestamptz"
+    // Other defaults were chosen by whoever made the table, so they are better than anything made up here.
+    if !c.fallback.is_empty() && !(spread && (is_time || b == "bool")) { return .None }
+    let after_all = "(SELECT coalesce(max(${quoted(c.name)}), 0) FROM ${full_name(table)}) + n.i"
+    if b == "int2" || b == "int4" || b == "int8" {
+        if c.unique { return .Some(after_all) }
+        let (from, to): (i64, i64) = if speaks_of(name, ["quantity", "qty", "count"]) { (1, 10) } else if name == "age" || name.ends_with("_age") { (18, 90) } else if speaks_of(name, ["year"]) { (1990, 2025) }
+            else if speaks_of(name, ["rating", "stars"]) { (1, 5) } else if speaks_of(name, ["percent"]) { (0, 100) } else { (1, 1000) }
+        let low = bound(c.rules, ">=") ?? (match bound(c.rules, ">") { .Some(x) => x + 1, .None => from })
+        let high = bound(c.rules, "<=") ?? (match bound(c.rules, "<") { .Some(x) => x - 1, .None => if low < to { to } else { low + 1000 } })
+        // A rule may leave less room than the guess above.
+        if low > high { low = high }
+        return .Some("$low + floor(random() * ${high - low + 1})::int")
+    }
+    if b == "numeric" || b == "float4" || b == "float8" || b == "money" {
+        if c.unique { return .Some(after_all) }
+        // `numeric(5, 2)` holds 3 digits before the point.
+        let whole = if c.size == 0 { 3 } else if c.size > c.scale { std.num.min(c.size - c.scale, 3) } else { 0 }
+        let most = if whole == 0 { "0.9" } else if whole == 1 { "9" } else if whole == 2 { "99" } else { "999" }
+        if bound(c.rules, "<=") is .Some(high) { if high > 0 && high < 999 { most = "$high" } }
+        let digits = if c.size == 0 { 2 } else { c.scale }
+        let value = "round((random() * $most)::numeric, $digits)"
+        return .Some(if b == "money" { "$value::money" } else { value })
+    }
+    if b == "text" || b == "varchar" || b == "bpchar" || b == "citext" || b == "name" {
+        let limited = c.size > 0
+        let text = made_text(table.lower, name)
+        // Something random at the end, and when there is no room for both, only that. Some texts, such as
+        // an email address, are random already.
+        if c.unique { text = if limited && c.size < 40 { "md5(random()::text || n.i)" } else if text.contains("md5(") { text } else { "$text || ' ' || substr(md5(random()::text || n.i), 1, 10)" } }
+        return .Some(if limited { "left($text, ${c.size})" } else { text })
+    }
+    if b == "bool" { return .Some("random() < 0.5") }
+    if b == "date" { return .Some(if c.unique { "(SELECT coalesce(max(${quoted(c.name)}), current_date) FROM ${full_name(table)}) + n.i" } else { "current_date - floor(random() * 365)::int" }) }
+    if b == "timestamp" { return .Some("localtimestamp - random() * interval '365 days'") }
+    if b == "timestamptz" { return .Some("now() - random() * interval '365 days'") }
+    if b == "time" || b == "timetz" { return .Some("(time '00:00' + random() * interval '24 hours')::$b") }
+    if b == "interval" { return .Some("random() * interval '10 days'") }
+    if b == "uuid" { return .Some("md5(random()::text || n.i)::uuid") }
+    if b == "json" || b == "jsonb" { return .Some("${b}_build_object('number', n.i, 'active', random() < 0.5)") }
+    if b == "bytea" { return .Some("decode(md5(random()::text), 'hex')") }
+    if b == "inet" { return .Some("('10.0.' || floor(random() * 256)::int || '.' || floor(random() * 256)::int)::inet") }
+    if !c.needed { return .None }
+    // The internal names of list types begin with `_`.
+    if b.starts_with("_") { return .Some("'{}'") }
+    .Some("NULL")
+}
+
+/// One `INSERT` that adds `count` rows of test data to a table.
+// The statement has up to three parts. `WITH ref1 AS (…)` numbers rows of a table that a foreign key refers
+// to. `SELECT … FROM generate_series(1, 100)` makes a hundred rows. And each new row takes one of the
+// numbered ones, so that all foreign keys lead somewhere.
+pub fn fill_sql(cat: Catalog, table: Object, facts: Vec<ColumnFacts>, count: u64) -> str {
+    let place = full_name(table)
+    let links: Vec<Link> = []
+    let taken: Set<u64> = Set.new()
+    for l in cat.links {
+        if l.from != table.oid || cat.relation(l.to) is .None { continue }
+        // A column can be in two foreign keys. The first one decides then.
+        let fresh = true
+        for n in l.columns {
+            if taken.contains(n) { fresh = false }
+            for f in facts { if f.number == n && f.closed() { fresh = false } }
+        }
+        if !fresh { continue }
+        for n in l.columns { let _ = taken.insert(n) }
+        links.push(l.clone())
+    }
+    // Several foreign keys that must be unique together, as in a table that connects two others, get every
+    // combination once. This holds what to divide by for that.
+    let paired: Vec<u64> = []
+    for i in 0..links.len() {
+        let all = true
+        for n in links[i].columns { for f in facts { if f.number == n && !f.unique_with { all = false } } }
+        if all { paired.push(i) }
+    }
+    let parts: Vec<str> = []
+    let joins = ""
+    let divide = ""
+    for i in 0..links.len() {
+        let l = links[i]
+        let ref = "ref${i + 1}"
+        let target = cat.objects[cat.relation(l.to) ?? 0].clone()
+        let names: Vec<str> = []
+        for n in l.targets { names.push(quoted(target.column(n) ?? "?")) }
+        let alone = false
+        if l.columns.len() == 1 { for f in facts { if f.number == l.columns[0] && f.unique { alone = true } } }
+        let free = if alone { " AS t WHERE NOT EXISTS (SELECT FROM $place AS x WHERE x.${quoted(table.column(l.columns[0]) ?? "?")} = t.${names[0]})" } else { "" }
+        let list = std.text.join(names, ", ")
+        parts.push("$ref AS (\n  SELECT row_number() OVER (ORDER BY random()) AS pos, $list\n  FROM (SELECT $list FROM ${full_name(target)}$free LIMIT ${if alone { count } else { 1000 }}) AS picked\n)")
+        let size = "(SELECT nullif(count(*), 0) FROM $ref)"
+        if alone {
+            // Each row can be used once, so there may be fewer new rows than asked for.
+            joins.push("\nJOIN $ref ON $ref.pos = n.i")
+        } else if paired.len() > 1 && paired.contains(i) {
+            joins.push("\nLEFT JOIN $ref ON $ref.pos = 1 + (n.i - 1)$divide % $size")
+            divide.push(" / $size")
+        } else {
+            // A different large prime for each, so that they do not go in step.
+            joins.push("\nLEFT JOIN $ref ON $ref.pos = 1 + (n.i::bigint * ${[7919u64, 6101, 4591, 3571, 2803, 1709][i % 6]}) % $size")
+        }
+    }
+    let names: Vec<str> = []
+    let lines: Vec<(str, str)> = []
+    let left: Vec<str> = []
+    for f in facts {
+        let value = made_value(table, f)
+        for i in 0..links.len() {
+            for k in 0..links[i].columns.len() {
+                if links[i].columns[k] == f.number { value = .Some("ref${i + 1}.${quoted(cat.objects[cat.relation(links[i].to) ?? 0].column(links[i].targets[k]) ?? "?")}") }
+            }
+        }
+        let .Some(sql) = value.clone() else {
+            left.push(one_line(f.name))
+            continue
+        }
+        names.push(quoted(f.name))
+        let remark = one_line(f.name).replace("\r", " ")
+        if sql == "NULL" { remark.push(": write a value of type ${f.kind} here") }
+        else if !f.rules.is_empty() { remark.push(", which has a rule: ${one_line(f.rules).replace("\r", " ")}") }
+        lines.push((sql, remark))
+    }
+    let out = "-- Test data for ${one_line(table.name)}. Change what you like, then press F5 to add the rows."
+    if !left.is_empty() { out.push("\n-- Left to their defaults: ${std.text.join(left, ", ").replace("\r", " ")}") }
+    out.push("\n")
+    if !parts.is_empty() { out.push("WITH ${std.text.join(parts, ", ")}\n") }
+    out.push("INSERT INTO $place")
+    if names.is_empty() {
+        // Not a single column to fill in: PostgreSQL makes one row of defaults at a time.
+        out.push(" DEFAULT VALUES")
+        return out
+    }
+    out.push(" (${std.text.join(names, ", ")})\nSELECT")
+    for i in 0..lines.len() {
+        let (sql, remark) = lines[i].clone()
+        out.push("\n  $sql${if i + 1 < lines.len() { "," } else { "" }}  -- $remark")
+    }
+    out.push("\nFROM generate_series(1, $count) AS n(i)$joins")
+    // Made-up values can repeat something that must be unique. Such a row is left out, not an error.
+    for f in facts { if f.unique || f.unique_with { return "$out\nON CONFLICT DO NOTHING" } }
+    out
+}

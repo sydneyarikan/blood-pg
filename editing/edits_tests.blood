@@ -1,0 +1,231 @@
+/// Tests for changing rows: the SQL, collecting, the panels, and test data.
+///
+/// `shop_keys` and `orders_grid` come from `results/grid_tests.blood`, and `with_orders`, `press` and
+/// `done` from the tests of the screen. No server is needed.
+namespace blood_pg
+
+/// A cell of `orders_grid` with a new value.
+priv fn cell_at(row: u64, column: u64, value: Option<str>) -> Edit {
+    let g = orders_grid()
+    g.table.selected = row
+    g.column = column
+    match cell_edit(shop_keys(), g, value) { .Ok(e) => e.clone(), .Err(why) => Edit { table: 0, place: why.clone(), name: "", kind: .Delete } }
+}
+
+priv fn some_edits() -> Vec<Edit> { [cell_at(0, 2, .Some("x")), Edit { table: 20, place: "\"public\".\"orders\"", name: "orders", kind: .Insert([("note", .None)]) }] }
+
+priv fn fact(number: u64, name: str, base: str, needed: bool = false, fallback: str = "", rules: str = "", unique: bool = false, unique_with: bool = false) -> ColumnFacts {
+    ColumnFacts { number, name: name.clone(), kind: base.clone(), base: base.clone(), needed, fallback: fallback.clone(), rules: rules.clone(), unique, unique_with }
+}
+
+priv fn order_facts() -> Vec<ColumnFacts> {
+    let status = fact(5, "status", "status", true)
+    status.labels = ["new", "it's paid"]
+    let total = fact(6, "total", "int4")
+    total.computed = true
+    [fact(1, "id", "int4", true, "nextval('orders_id_seq'::regclass)", "", true), fact(2, "customer_id", "int4", true), fact(4, "note", "text"), status, total]
+}
+
+priv fn order_form() -> RowForm {
+    RowForm { table: 20, place: "\"public\".\"orders\"", name: "orders", facts: order_facts(), entries: [.Default, .Default, .Default, .Default, .Default], leads: ["", "customers", "", "", ""] }
+}
+
+test "a change names exactly one row, or is refused" {
+    assert cell_at(0, 2, .Some("x\\'")).sql() == "UPDATE \"public\".\"orders\"\nSET \"note\" = E'x\\\\'''\nWHERE \"id\" = '9'\n  AND pg_catalog.format('%s', \"note\") = 'it''s'\nRETURNING *"
+    assert cell_at(1, 2, .Some("")).sql() == "UPDATE \"public\".\"orders\"\nSET \"note\" = ''\nWHERE \"id\" = '10'\n  AND \"note\" IS NULL\nRETURNING *"
+    let g = orders_grid()
+    g.column = 2
+    if row_edit(shop_keys(), g) is .Ok(e) { assert e.sql() == "DELETE FROM \"public\".\"orders\"\nWHERE \"id\" = '9'\nRETURNING *" } else { assert false }
+    let joined = g.clone()
+    joined.columns[1] = joined.columns[0].clone()
+    assert row_edit(shop_keys(), joined).is_err()
+    let keyless = g.clone()
+    keyless.columns[0].table = 0
+    if row_edit(shop_keys(), keyless) is .Err(why) { assert why == "The result needs the primary key too: add id to the query" } else { assert false }
+    let made = g.clone()
+    made.columns[2].table = 0
+    assert row_edit(shop_keys(), made).is_err()
+    let cat = shop_keys()
+    cat.keys = Map.new()
+    assert row_edit(cat, g).is_err()
+    g.view = []
+    assert row_edit(shop_keys(), g).is_err()
+}
+
+test "collected changes of one row become one statement" {
+    let edits: Vec<Edit> = []
+    collect(mut edits, cell_at(0, 2, .Some("a")))
+    collect(mut edits, cell_at(0, 1, .None))
+    collect(mut edits, cell_at(1, 2, .Some("other row")))
+    assert edits.len() == 2
+    collect(mut edits, cell_at(0, 2, .Some("b")))
+    assert edits[0].sql() == "UPDATE \"public\".\"orders\"\nSET \"note\" = 'b',\n    \"customer_id\" = NULL\nWHERE \"id\" = '9'\n  AND pg_catalog.format('%s', \"note\") = 'it''s'\n  AND pg_catalog.format('%s', \"customer_id\") = '7'\nRETURNING *"
+    assert edits[0].told() == "orders, id 9 · note: it's → b · customer_id: 7 → NULL"
+    // Back to the old value, and the change is gone.
+    collect(mut edits, cell_at(1, 2, .None))
+    assert edits.len() == 1
+    // A deleted row needs no other change.
+    let gone = cell_at(0, 2, .None)
+    gone.kind = .Delete
+    collect(mut edits, gone)
+    assert edits.len() == 1 && edits[0].kind is .Delete
+    // New rows never belong together.
+    let fresh = Edit { table: 20, place: "t", name: "t", kind: .Insert([]) }
+    collect(mut edits, fresh)
+    collect(mut edits, fresh)
+    assert edits.len() == 3 && edits[1].sql() == "INSERT INTO t DEFAULT VALUES\nRETURNING *"
+}
+
+test "results show changes, and lose or gain rows" {
+    let g = orders_grid()
+    g.view = [2, 0, 1]
+    let gone = cell_at(0, 2, .None)
+    gone.kind = .Delete
+    let fresh = Edit { table: 20, place: "t", name: "t", kind: .Insert([]) }
+    // The table has the columns id, customer_id and note, in this order.
+    let ok = show_applied(mut g, shop_keys(), [gone, cell_at(1, 2, .Some("x")), fresh.clone()], [
+        [.Some("9"), .Some("7"), .Some("it's")], [.Some("10"), .Some("3"), .Some("x")], [.Some("11"), .None, .Some("new")]])
+    assert ok && g.rows.len() == 3 && g.view == [1, 0, 2]
+    assert g.rows[0] == [.Some("10"), .Some("3"), .Some("x")] && g.rows[2] == [.Some("11"), .None, .Some("new")]
+    // With unread rows, nobody knows where the new one belongs.
+    g.more = true
+    assert !show_applied(mut g, shop_keys(), [fresh], [[.Some("12"), .None, .None]]) && g.rows.len() == 3
+}
+
+test "changes are collected, shown and made together" {
+    let a = with_orders()
+    a.grid.column = 2
+    let _ = press(mut a, 'e')
+    go(mut a, "!")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, 's')
+    assert a.jobs.is_empty() && a.edits.len() == 1 && a.panel is .None
+    let t = screen(mut a, 130, 30)
+    assert t.contains("it's!") && t.contains("1 change collected")
+    // Opening the cell again goes on from the collected value.
+    let _ = press(mut a, 'e')
+    assert a.change_text.text() == "it's!"
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, 'd')
+    assert screen(mut a, 130, 30).contains("DELETE FROM")
+    // Running one alone is not offered any more.
+    let _ = press(mut a, 'y')
+    assert a.jobs.is_empty()
+    let _ = press(mut a, 's')
+    let _ = press(mut a, 'e')
+    assert a.failed && a.note.contains("marked for deletion")
+    let _ = press(mut a, 'q', terminal.MOD_CTRL)
+    assert a.warned && a.note.contains("2 changes collected but not saved")
+    let _ = press(mut a, 'w')
+    let list = screen(mut a, 130, 40)
+    assert list.contains("orders, id 9 · note: it's → it's!") && list.contains("2 changes: all or none")
+    let _ = press(mut a, 'y')
+    if a.jobs[0] is .Apply { steps } { assert steps.len() == 2 && steps[1].starts_with("DELETE") } else { assert false }
+    // A failure keeps them all.
+    done(mut a, .Missed(1))
+    assert a.edits.len() == 2 && a.note.contains("number 2") && a.grid.rows.len() == 3
+    let _ = press(mut a, 'w')
+    let _ = press(mut a, 'y')
+    done(mut a, .Applied([[.Some("9"), .Some("7"), .Some("it's!")], [.Some("10"), .None, .None]]))
+    assert a.edits.is_empty() && a.grid.rows.len() == 2 && a.grid.rows[0][2] == .Some("it's!") && a.note == "Made 2 changes"
+}
+
+test "a row marked for deletion can be kept, and changes thrown away" {
+    let a = with_orders()
+    let _ = press(mut a, 'd')
+    let _ = press(mut a, 'n')
+    assert a.panel is .None && a.edits.is_empty()
+    let _ = press(mut a, 'd')
+    let _ = press(mut a, 's')
+    let _ = press(mut a, 'd')
+    assert a.edits.is_empty() && a.panel is .None
+    let _ = press(mut a, 'd')
+    let _ = press(mut a, 's')
+    let _ = press(mut a, 'w')
+    let _ = press(mut a, 'x')
+    assert a.edits.len() == 1
+    let _ = press(mut a, 'y')
+    assert a.edits.is_empty() && a.panel is .None && a.jobs.is_empty()
+}
+
+test "a new row is filled in, checked and added" {
+    let a = with_orders()
+    let _ = press(mut a, 'a')
+    assert asked(a) == "facts 20"
+    done(mut a, .Facts { table: 20, goal: .NewRow, facts: order_facts() })
+    let t = screen(mut a, 130, 40)
+    assert t.contains("New row in orders") && t.contains("numbered by itself") && t.contains("int4 → customers") && t.contains("needs a value") && !t.contains("total")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.failed && a.note == "customer_id needs a value."
+    let _ = press(mut a, terminal.KEY_DOWN)
+    go(mut a, "7")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, 'n', terminal.MOD_CTRL)
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_LEFT)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    a.jobs = []
+    let _ = press(mut a, 'y')
+    assert asked(a) == "INSERT INTO \"public\".\"orders\" (\"customer_id\", \"note\", \"status\")\nVALUES ('7', NULL, 'new')\nRETURNING *" || asked(a).contains("'it''s paid'")
+    // A refused row comes back with everything that was typed.
+    done(mut a, .Failed("ERROR"))
+    assert a.panel is .NewRow && a.failed
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, 'y')
+    done(mut a, .Applied([[.Some("11"), .Some("7"), .None]]))
+    assert a.form is .None && a.grid.rows.len() == 4 && a.grid.at() == .Some(3) && a.note == "Added 1 row"
+    a.read_only = true
+    a.jobs = []
+    for key in "adeg".chars() {
+        let _ = press(mut a, key)
+        assert a.jobs.is_empty() && a.panel is .None
+    }
+}
+
+test "test data goes into the editor and does not run" {
+    let a = with_orders()
+    write(mut a, "")
+    a.pane = .Tables
+    a.side_table.selected = 2
+    let _ = press(mut a, 'g')
+    assert screen(mut a, 130, 30).contains("How many rows of test data for orders: 100")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    if a.jobs[0] is .Facts { goal, .. } { assert goal == .Fill(100) } else { assert false }
+    done(mut a, .Facts { table: 20, goal: .Fill(100), facts: order_facts() })
+    assert a.pane is .Editor && a.editor.text().contains("generate_series(1, 100)") && a.jobs.len() == 1
+}
+
+test "test data follows keys, rules, types and names" {
+    let cat = shop_keys()
+    let table = cat.objects[1].clone()
+    let sql = fill_sql(cat, table, order_facts(), 50)
+    assert sql.contains("-- Left to their defaults: id, total") && sql.contains("INSERT INTO \"public\".\"orders\" (\"customer_id\", \"note\", \"status\")")
+    assert sql.contains("ref1.\"id\",  -- customer_id") && sql.contains("FROM (SELECT \"id\" FROM \"public\".\"customers\" LIMIT 1000)")
+    assert sql.contains("(ARRAY['new', 'it''s paid']::status[])[1 + floor(random() * 2)::int]") && sql.ends_with("ON CONFLICT DO NOTHING")
+    // A foreign key that must be unique uses each row once.
+    let single = fill_sql(cat, table, [fact(2, "customer_id", "int4", true, "", "", true)], 5)
+    assert single.contains("\nJOIN ref1 ON ref1.pos = n.i") && single.contains("WHERE NOT EXISTS (SELECT FROM \"public\".\"orders\" AS x WHERE x.\"customer_id\" = t.\"id\") LIMIT 5")
+    assert fill_sql(cat, table, [fact(1, "id", "int4", true, "nextval('s')")], 5).ends_with("INSERT INTO \"public\".\"orders\" DEFAULT VALUES")
+}
+
+test "rules limit what is made up" {
+    assert allowed("CHECK ((status = ANY (ARRAY['a'::text, 'b''c'::text])))") == ["a", "b'c"]
+    assert allowed("CHECK ((status <> 'a'::text))").is_empty() && allowed("CHECK ((NOT (status = ANY (ARRAY['a'::text]))))").is_empty()
+    assert bound("CHECK (((stars >= 1) AND (stars <= 5)))", "<=") == .Some(5) && bound("CHECK ((n > '-3'))", ">=") is .None
+    assert bound("CHECK ((price > (0)::numeric))", ">") == .Some(0)
+    let table = shop_keys().objects[1].clone()
+    assert made_value(table, fact(9, "stars", "int4", true, "", "CHECK (((stars >= 2) AND (stars <= 4)))")) == .Some("2 + floor(random() * 3)::int")
+    assert made_value(table, fact(9, "big", "int4", true, "", "CHECK ((big > 5000))")) == .Some("5001 + floor(random() * 1001)::int")
+    let short = fact(9, "code", "varchar", true, "", "", true)
+    short.size = 8
+    assert made_value(table, short) == .Some("left(md5(random()::text || n.i), 8)")
+    let email = made_value(table, fact(9, "email", "text", true, "", "", true)) ?? ""
+    assert email.ends_with("'@example.com'")
+    let price = fact(9, "price", "numeric")
+    price.size = 4
+    price.scale = 2
+    assert made_value(table, price) == .Some("round((random() * 99)::numeric, 2)")
+    assert made_value(table, fact(9, "kept", "text", true, "'x'::text")) is .None && made_value(table, fact(9, "at", "timestamptz", true, "now()")) is .Some(_)
+    assert made_value(table, fact(9, "shape", "polygon")) is .None && made_value(table, fact(9, "shape", "polygon", true)) == .Some("NULL")
+}

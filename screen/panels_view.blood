@@ -5,8 +5,8 @@
 namespace blood_pg
 
 /// All keys, for F1. A line without a second part is a heading.
-// A list of 53 pairs. When a line is added, the number has to change too, or it does not compile.
-pub const HELP: [(str, str); 53] = [
+// A list of 59 pairs. When a line is added, the number has to change too, or it does not compile.
+pub const HELP: [(str, str); 59] = [
     ("Anywhere", ""),
     ("F1", "this list"),
     ("F2", "search the queries you ran before"),
@@ -31,6 +31,8 @@ pub const HELP: [(str, str); 53] = [
     ("Enter", "show the rows, or fold a schema"),
     ("d", "show the columns"),
     ("i", "import a CSV file"),
+    ("a", "add a row"),
+    ("g", "write an INSERT that makes test data"),
     ("/", "filter the list"),
     ("r", "read the list again"),
     ("Results", ""),
@@ -42,9 +44,13 @@ pub const HELP: [(str, str); 53] = [
     ("/", "show only rows with some text; Esc shows all again"),
     ("c", "copy the cell or the row"),
     ("e", "change this cell"),
+    ("a", "add a row"),
+    ("d", "delete this row; on a row marked for deletion, keep it"),
+    ("w", "look at the collected changes, and make them all"),
     ("v", "look into a JSON value"),
     ("p", "draw a chart"),
     ("x", "export to CSV"),
+    ("s, before a change runs", "collect it, to run it together with others"),
     ("In a chart", ""),
     ("Left, Right", "another column of numbers"),
     ("p", "bars or a line"),
@@ -72,10 +78,11 @@ priv fn panel_hints(a: App) -> Vec<tui.kit.KeyHint> {
         .Chart => [hint("←→", "other column"), hint("p", if a.chart_line { "bars" } else { "line" }), hint("↑↓", "scroll"), hint("esc", "close")],
         .Activity => if a.watch == 2 { [hint("1/2/3", "queries, locks, sizes"), hint("↑↓←→", "move"), hint("esc", "close")] } else { [hint("1/2/3", "queries, locks, sizes"), hint("↑↓←→", "move"), hint("c", "cancel this query"), hint("esc", "close")] },
         .Map => [hint("↑↓←→", "choose"), hint("enter", "put in the middle"), hint("b", "back"), hint("o", "rows"), hint("esc", "close")],
-        .Change => {
-            let ready = match a.change { .Some(c) => !c.sql.is_empty(), .None => false }
-            if ready { [hint("y", "run it"), hint("n", "go on editing")] } else { [hint("enter", "look at the change"), hint("alt-enter", "new line"), hint("^N", "NULL"), hint("esc", "never mind")] }
-        },
+        .Change | .NewRow | .Review => if a.review is .Some(_) {
+            if a.edits.is_empty() { [hint("y", "run it now"), hint("s", "collect it, to run several together"), hint("n", if a.panel is .Review { "never mind" } else { "go on editing" })] } else { [hint("s", "add it to the collected changes"), hint("n", if a.panel is .Review { "never mind" } else { "go on editing" })] }
+        } else if a.panel is .Change { [hint("enter", "look at the change"), hint("alt-enter", "new line"), hint("^N", "NULL"), hint("esc", "never mind")] }
+        else { [hint("type", "a value"), hint("↑↓", "column"), hint("←→", "next choice"), hint("^N", "NULL, empty, default"), hint("enter", "look at the INSERT"), hint("esc", "never mind")] },
+        .Edits => [hint("y", "make them all"), hint("d", "drop this one"), hint("x", "drop all"), hint("esc", "close")],
         _ => [hint("↑↓", "move"), hint("esc", "close")],
     }
 }
@@ -111,11 +118,15 @@ priv fn draw_panel(mut a: App, width: u16, mut v: tui.View<Msg>) {
         .Activity => "Server",
         .Map => "Map",
         .Change | .None => "Change a cell",
+        .Review => "Delete a row",
+        .NewRow => match a.form { .Some(f) => "New row in ${f.name}", .None => "New row" },
+        .Edits => "Collected changes",
     }
     let side = match a.panel {
         .Queries => "${matching_queries(a).len()} of ${a.queries.len()}",
         .Plan => if a.plan.ran { "ran in ${milliseconds(a.plan.total)} · planned in ${milliseconds(a.plan.planning)}" } else { "estimated, in PostgreSQL's cost units" },
         .Chart => if a.grid.more || a.grid.cut || a.grid.total is .Some(_) { "the first ${a.grid.view.len()} rows" } else { "${a.grid.view.len()} rows" },
+        .Edits => "${counted(a.edits.len())}: all or none",
         .Activity => if a.watched[a.watch].columns.is_empty() { "reading…" } else { "${a.watched[a.watch].view.len()} · every 2 s" },
         _ => "",
     }
@@ -148,12 +159,13 @@ priv fn draw_panel(mut a: App, width: u16, mut v: tui.View<Msg>) {
                     for line in a.watch_problem.lines() { v.text_untrusted(line, width: .Fill, height: .fixed(1), foreground: th.danger.foreground) }
                 } else if !a.watched[which].columns.is_empty() {
                     a.watched[which].table.clamp(a.watched[which].view.len(), rows)
-                    draw_grid(mut a.watched[which], rows, true, true, room, mut v)
+                    draw_grid(mut a.watched[which], [], rows, true, true, room, mut v)
                     if a.watched[which].view.is_empty() { v.text("Nothing at the moment.", height: .fixed(1), foreground: th.quiet.foreground) }
                 }
             },
             .Map => draw_paint(draw_map(a.catalog, a.map_table, a.map_side, a.panel_table.selected, room, a.panel_rows), mut v),
-            .Change => draw_change(mut a, room, mut v),
+            .Change | .Review | .NewRow => if a.review is .Some(e) { draw_review(a, e, room, mut v) } else if a.panel is .Change { draw_change(mut a, room, mut v) } else { draw_row_form(mut a, mut v) },
+            .Edits => draw_edits(mut a, room, mut v),
             .None => {},
         }
     }
@@ -282,22 +294,4 @@ priv fn draw_json(mut a: App, mut v: tui.View<Msg>) {
             v.on_click(.PickPanel(i))
         }
     }
-}
-
-priv fn draw_change(mut a: App, room: u64, mut v: tui.View<Msg>) {
-    let th = v.theme()
-    let .Some(c) = a.change.clone() else { return }
-    if !c.sql.is_empty() {
-        v.text("This will run:", height: .fixed(1), foreground: th.warn.foreground, bold: true)
-        let lines = wrap(c.sql, room)
-        let fit = std.num.max(a.panel_rows, 2) - 1
-        for i in 0..std.num.min(lines.len(), fit) { v.text_untrusted(if i + 1 == fit && lines.len() > fit { "… and ${lines.len() - i} more lines" } else { lines[i].clone() }, width: .Fill, height: .fixed(1), foreground: th.text.foreground) }
-        return
-    }
-    let name = if c.column < a.grid.columns.len() { one_line(a.grid.columns[c.column].name) } else { "" }
-    v.text_untrusted(if c.null { "$name is NULL. Type to give it a value." } else { "New value of $name:" }, width: .Fill, height: .fixed(1), foreground: if c.null { th.warn.foreground } else { th.quiet.foreground })
-    let height = std.num.max(a.panel_rows, 4) - 1
-    let inner = if room > 4 { room - 4 } else { 1 }
-    a.change_text.sync_scroll_with(inner.to_u16(), if height > 2 { (height - 2).to_u16() } else { 1 }, v.width_method)
-    tui.text_input_themed(mut v, "change", mut a.change_text, if c.null { "NULL" } else { "an empty text" }, tui.TextInputOptions { width: .Fill, height: .fixed(height.to_u16()), border: .Rounded, padding: .x(PAD), disabled: a.panel is .None })
 }

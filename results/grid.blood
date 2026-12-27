@@ -226,37 +226,3 @@ pub fn follow_sql(cat: Catalog, g: Grid) -> Result<(str, str), str> {
     }
     .Err(why)
 }
-
-/// An `UPDATE` that changes the selected cell to `value`, and nothing else. It finds the row by
-/// its primary key and only if the cell still holds what the screen shows.
-// This is written to be careful rather than clever: each line that returns `.Err` is a case where the
-// wrong row could be changed. `change_row` in `db.blood` then also checks that exactly one row changed.
-pub fn change_sql(cat: Catalog, g: Grid, value: Option<str>) -> Result<str, str> {
-    let .Some(r) = g.at() else { return .Err("There is no row to change") }
-    let c = g.columns[g.column]
-    let found: Option<u64> = if c.table == 0 { .None } else { cat.relation(c.table) }
-    let .Some(o) = found else { return .Err("${c.name} does not come straight from a table, so it cannot be changed here") }
-    let table = cat.objects[o].clone()
-    if !table.detail.ends_with("table") { return .Err("${table.name} is a ${table.detail}; only tables can be changed here") }
-    let keys = cat.keys.lookup(c.table) ?? []
-    if keys.is_empty() { return .Err("${table.name} has no primary key, so its rows cannot be told apart") }
-    if place_of(g, c.table, c.number).is_err() { return .Err("${table.name} is in this result more than once, so the row is not certain") }
-    let .Some(name) = table.column(c.number) else { return .Err("The columns of ${table.name} have changed; press r in the table list") }
-    let out = "UPDATE ${full_name(table)}\nSET ${quoted(name)} = ${match value { .Some(text) => literal(text), .None => "NULL" }}\nWHERE "
-    for i in 0..keys.len() {
-        let key = table.column(keys[i]) ?? "?"
-        let at = match place_of(g, c.table, keys[i]) {
-            .Ok(at) => at,
-            .Err(twice) => return .Err(if twice { "${table.name} is in this result more than once, so the row is not certain" } else { "The result needs the primary key too: add $key to the query" }),
-        }
-        if i > 0 { out.push("\n  AND ") }
-        let .Some(held) = g.rows[r][at].clone() else { return .Err("This row has no $key, so it is not a row of ${table.name}") }
-        out.push("${quoted(key)} = ${literal(held)}")
-    }
-    // `format` writes a value just as results show it, also for types without an equality.
-    out.push(match g.rows[r][g.column] {
-        .Some(old) => "\n  AND pg_catalog.format('%s', ${quoted(name)}) = ${literal(old)}",
-        .None => "\n  AND ${quoted(name)} IS NULL",
-    })
-    .Ok("$out\nRETURNING ${quoted(name)}")
-}

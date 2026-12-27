@@ -200,8 +200,8 @@ priv fn shown_columns(mut g: Grid, room: u64) -> Vec<(u64, u16)> {
 }
 
 /// Draws `rows` rows of a result under its column names. `watched` says whose rows they are when
-/// they are clicked.
-priv fn draw_grid(mut g: Grid, rows: u64, on_pane: bool, watched: bool, room: u64, mut v: tui.View<Msg>) {
+/// they are clicked. Rows and cells that `edits` will change look different.
+priv fn draw_grid(mut g: Grid, edits: Vec<Edit>, rows: u64, on_pane: bool, watched: bool, room: u64, mut v: tui.View<Msg>) {
     let th = v.theme()
     let shown = shown_columns(mut g, room)
     v.row(width: .Fill, height: .fixed(1), gap: 2, background: th.raised, clip: true) { v =>
@@ -211,13 +211,31 @@ priv fn draw_grid(mut g: Grid, rows: u64, on_pane: bool, watched: bool, room: u6
         }
     }
     let (first, end) = g.table.visible_bounds(g.view.len(), rows)
+    // Which collected changes can be seen in this result, and where their keys are in it.
+    let marks: Vec<(u64, Vec<u64>)> = []
+    for i in 0..edits.len() { if key_places(g, edits[i]) is .Some(places) { marks.push((i, places.clone())) } }
     for r in first..end {
         let on = on_pane && r == g.table.selected
+        let mark: Option<u64> = .None
+        for (i, places) in marks { if is_row(g, g.view[r], edits[i], places) { mark = .Some(i) } }
         v.indexed(r) { v =>
             v.row_keyed("r", width: .Fill, height: .fixed(1), gap: 2, clip: true, background: if on { th.selected } else { tui.Color {} }) { v =>
                 for (c, cells) in shown {
                     let width: tui.Sizing = .fixed(cells)
                     let align: tui.TextAlign = if g.columns[c].numeric { .End } else { .Start }
+                    // A collected change: the new value, or the old one in red if the row is to go.
+                    if mark is .Some(i) {
+                        let fresh: Option<str> = .None
+                        match edits[i].kind {
+                            .Delete => if g.columns[c].table == edits[i].table { fresh = .Some("${one_line(g.rows[g.view[r]][c].clone() ?? "NULL")}") },
+                            .Update(cells) => for x in cells { if x.number == g.columns[c].number && g.columns[c].table == edits[i].table { fresh = .Some(one_line(x.new.clone() ?? "NULL")) } },
+                            .Insert(_) => {},
+                        }
+                        if fresh is .Some(text) {
+                            v.text_untrusted(text, width: width, height: .fixed(1), align: align, foreground: if edits[i].kind is .Delete { th.danger.foreground } else { th.warn.foreground }, bold: true)
+                            continue
+                        }
+                    }
                     match g.rows[g.view[r]][c] {
                         .Some(text) => v.text_untrusted(one_line(text), width: width, height: .fixed(1), align: align, foreground: th.text.foreground),
                         .None => v.text("NULL", width: width, height: .fixed(1), align: align, foreground: th.faint.foreground, italic: true),
@@ -313,6 +331,7 @@ priv fn draw_results(mut a: App, width: u16, mut v: tui.View<Msg>) {
         let n = a.grid.view.len()
         v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
             v.text_untrusted(if a.grid.title.is_empty() { "Results" } else { a.grid.title.clone() }, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+            if !a.edits.is_empty() { v.text("${counted(a.edits.len())} collected, w shows them", height: .fixed(1), foreground: th.warn.foreground, bold: true) }
             if !a.trail.is_empty() { v.text("b goes back", height: .fixed(1), foreground: th.link.foreground) }
             if !a.grid.find.is_empty() { v.text_untrusted("with “${a.grid.find}”", height: .fixed(1), foreground: th.warn.foreground) }
             if a.grid.sort is .Some((c, down)) { v.text_untrusted("by ${one_line(a.grid.columns[c].name)} ${if down { "↓" } else { "↑" }}", height: .fixed(1), foreground: th.warn.foreground) }
@@ -327,7 +346,7 @@ priv fn draw_results(mut a: App, width: u16, mut v: tui.View<Msg>) {
             draw_record(mut a, room, mut v)
         } else {
             let rows = a.grid_rows
-            draw_grid(mut a.grid, rows, on, false, room, mut v)
+            draw_grid(mut a.grid, a.edits, rows, on, false, room, mut v)
         }
     }
 }
@@ -386,7 +405,7 @@ priv fn hints(a: App) -> Vec<tui.kit.KeyHint> {
     match a.pane {
         .Tables => [
             tui.kit.KeyHint { key: "enter", label: "rows" }, tui.kit.KeyHint { key: "d", label: "columns" },
-            tui.kit.KeyHint { key: "/", label: "filter" }, tui.kit.KeyHint { key: "i", label: "import CSV" }, tui.kit.KeyHint { key: "r", label: "reload" },
+            tui.kit.KeyHint { key: "/", label: "filter" }, tui.kit.KeyHint { key: "a", label: "add row" }, tui.kit.KeyHint { key: "g", label: "test data" }, tui.kit.KeyHint { key: "i", label: "import CSV" }, tui.kit.KeyHint { key: "r", label: "reload" },
             tui.kit.KeyHint { key: "F8", label: "map" }, tui.kit.KeyHint { key: "F9", label: "databases" }, tui.kit.KeyHint { key: "tab", label: "next pane" }, tui.kit.KeyHint { key: "F1", label: "all keys" },
         ],
         .Editor => [
@@ -398,7 +417,7 @@ priv fn hints(a: App) -> Vec<tui.kit.KeyHint> {
             tui.kit.KeyHint { key: "↑↓", label: "scroll" }, tui.kit.KeyHint { key: "←→", label: "other rows" },
             tui.kit.KeyHint { key: "esc", label: "back" }, tui.kit.KeyHint { key: "q", label: "quit" },
         ] } else { [
-            tui.kit.KeyHint { key: "enter", label: "whole row" }, tui.kit.KeyHint { key: "f", label: "follow key" }, tui.kit.KeyHint { key: "s", label: "sort" }, tui.kit.KeyHint { key: "/", label: "search" }, tui.kit.KeyHint { key: "c", label: "copy" }, tui.kit.KeyHint { key: "e", label: "change" },
+            tui.kit.KeyHint { key: "enter", label: "whole row" }, tui.kit.KeyHint { key: "f", label: "follow key" }, tui.kit.KeyHint { key: "s", label: "sort" }, tui.kit.KeyHint { key: "/", label: "search" }, tui.kit.KeyHint { key: "c", label: "copy" }, tui.kit.KeyHint { key: "e", label: "change" }, tui.kit.KeyHint { key: "a", label: "add row" }, tui.kit.KeyHint { key: "d", label: "delete row" },
             tui.kit.KeyHint { key: "v", label: "JSON" }, tui.kit.KeyHint { key: "p", label: "chart" }, tui.kit.KeyHint { key: "x", label: "export CSV" }, tui.kit.KeyHint { key: "tab", label: "next pane" }, tui.kit.KeyHint { key: "F1", label: "all keys" },
         ] },
     }

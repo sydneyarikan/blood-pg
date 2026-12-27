@@ -116,23 +116,3 @@ test "a foreign key leads to its row" {
     g.column = 2
     assert follow_sql(shop_keys(), g) == .Err("note is not a foreign key")
 }
-
-test "a change names exactly one row, or is refused" {
-    let g = orders_grid()
-    g.column = 2
-    assert change_sql(shop_keys(), g, .Some("x\\'")) == .Ok("UPDATE \"public\".\"orders\"\nSET \"note\" = E'x\\\\'''\nWHERE \"id\" = '9'\n  AND pg_catalog.format('%s', \"note\") = 'it''s'\nRETURNING \"note\"")
-    g.table.selected = 1
-    assert change_sql(shop_keys(), g, .None) == .Ok("UPDATE \"public\".\"orders\"\nSET \"note\" = NULL\nWHERE \"id\" = '10'\n  AND \"note\" IS NULL\nRETURNING \"note\"")
-    let joined = g.clone()
-    joined.columns[1] = joined.columns[0].clone()
-    assert change_sql(shop_keys(), joined, .None).is_err()
-    let keyless = g.clone()
-    keyless.columns[0].table = 0
-    assert change_sql(shop_keys(), keyless, .None) == .Err("The result needs the primary key too: add id to the query")
-    let made = g.clone()
-    made.columns[2].table = 0
-    assert change_sql(shop_keys(), made, .None).is_err()
-    let cat = shop_keys()
-    cat.keys = Map.new()
-    assert change_sql(cat, g, .None).is_err()
-}

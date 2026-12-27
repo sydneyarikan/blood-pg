@@ -123,7 +123,7 @@ test "a cell changes only after its UPDATE was shown and agreed to" {
     // Opening something meanwhile must not lose track of the cell.
     let _ = press(mut a, f(1))
     let _ = press(mut a, terminal.KEY_ESCAPE)
-    done(mut a, .Changed([.Some("stored")]))
+    done(mut a, .Applied([[.Some("9"), .Some("7"), .Some("stored")]]))
     assert a.grid.rows[0][2] == .Some("stored") && !a.failed
 }
 
@@ -135,7 +135,7 @@ test "NULL can be set and left, and nothing runs without a change" {
     assert a.note.contains("already")
     let _ = press(mut a, 'n', terminal.MOD_CTRL)
     let _ = press(mut a, terminal.KEY_ENTER)
-    if a.change is .Some(c) { assert c.sql.contains("SET \"note\" = NULL") } else { assert false }
+    if a.review is .Some(e) { assert e.sql().contains("SET \"note\" = NULL") } else { assert false }
     let _ = press(mut a, 'n')
     let _ = press(mut a, terminal.KEY_ESCAPE)
     assert a.panel is .None && a.jobs.is_empty()
@@ -151,7 +151,7 @@ test "a change that matched no row says so" {
     go(mut a, "x")
     let _ = press(mut a, terminal.KEY_ENTER)
     let _ = press(mut a, 'y')
-    done(mut a, .Changed([]))
+    done(mut a, .Missed(0))
     assert a.failed && a.grid.rows[0][2] == .Some("it's")
 }
 
@@ -397,7 +397,7 @@ test "importing shows what will happen first" {
 
 test "every panel fits awkward sizes" {
     for size in [(200u16, 60u16), (80, 24), (40, 10), (20, 5), (3, 3), (1, 1)] {
-        for panel in [Panel.Help, Panel.Queries, Panel.Plan, Panel.Json, Panel.Chart, Panel.Activity, Panel.Map, Panel.Change] {
+        for panel in [Panel.Help, Panel.Queries, Panel.Plan, Panel.Json, Panel.Chart, Panel.Activity, Panel.Map, Panel.Change, Panel.Review, Panel.NewRow, Panel.Edits] {
             let a = with_orders()
             let _ = press(mut a, 't', terminal.MOD_CTRL)
             a.grid = orders_grid()
@@ -407,7 +407,9 @@ test "every panel fits awkward sizes" {
             a.json = read_json("{\"a\":[1,2]}") ?? []
             a.watched = [Grid {}, Grid {}, Grid {}]
             a.map_table = 20
-            a.change = .Some(Change { row: 0, column: 0, tab: 0 })
+            a.edits = some_edits()
+            a.form = .Some(order_form())
+            if panel is .Review { a.review = .Some(some_edits()[0].clone()) }
             assert screen(mut a, size.0, size.1).rt.grid.cols == size.0.to_u64()
         }
     }

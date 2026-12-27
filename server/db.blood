@@ -27,14 +27,25 @@ pub enum Job {
     Tables
     /// Write the open result to a CSV file: the rows on screen, then those still unread.
     Export { path: str, replace: bool, columns: Vec<str>, rows: Vec<Vec<Option<str>>> }
-    /// Run an `UPDATE` of a single row, and undo it unless it changed exactly one.
-    Change { sql: str }
+    /// Run statements that change one row each, together: all of them or none.
+    Apply { steps: Vec<str> }
+    /// Read what the catalog does not know about the columns of a table, for `goal`.
+    Facts { table: u32, goal: FactsFor }
     /// Read the column names of a CSV file that is to go into the table `schema.name`.
     Peek { path: str, schema: str, name: str }
     /// Send a CSV file to the `COPY` statement `sql`.
     Import { path: str, sql: str }
     /// Explain a query, running it when `run` is set.
     Plan { sql: str, lead: str, run: bool }
+}
+
+/// What the facts about a table are needed for.
+@derive(Copy, Eq, Show)
+pub enum FactsFor {
+    /// The form for a new row.
+    NewRow
+    /// This many rows of test data.
+    Fill(u64)
 }
 
 /// Work for the connection that watches the server, so that it goes on while a query runs.
@@ -92,8 +103,11 @@ pub enum Msg {
     Exported { path: str, rows: u64 }
     /// There is a file with that name already, so nothing was written.
     ExportExists
-    /// The changed cell as it is now, or nothing when no row matched.
-    Changed(Vec<Option<str>>)
+    /// The changes were made, and these are the rows as they are now.
+    Applied(Vec<Vec<Option<str>>>)
+    /// Nothing was changed, because this one of the changes did not find its row.
+    Missed(u64)
+    Facts { table: u32, goal: FactsFor, facts: Vec<ColumnFacts> }
     /// The column names in a CSV file, and what separates them.
     Peeked { path: str, schema: str, name: str, columns: Vec<str>, between: u8 }
     Imported { path: str, rows: u64 }
@@ -348,28 +362,37 @@ priv fn export(mut c: pg.Conn, mut cursor: Cursor, target: str, replace: bool, c
     }
 }
 
-/// Runs an `UPDATE` that must change exactly one row, inside the user's transaction if they have
-/// one open.
+/// Runs statements that must touch exactly one row each. If one of them fails or misses its row, all
+/// are undone. When the user has a transaction open, they become part of it.
 // A savepoint is a mark inside a transaction. Going back to it undoes only what came after, so a
 // failed change does not cost the user the rest of their transaction.
-priv fn change_row(mut c: pg.Conn, mut cursor: Cursor, sql: str) -> Msg needs { std.sys.Net, std.sys.Poll } {
+priv fn apply_steps(mut c: pg.Conn, mut cursor: Cursor, steps: Vec<str>) -> Msg needs { std.sys.Net, std.sys.Poll } {
     let own = true
+    let at: u64 = 0
+    let undo = "ROLLBACK"
     try {
         close_cursor(mut c, mut cursor)?
         own = c.tx_status() is .Idle
+        if !own { undo = "ROLLBACK TO SAVEPOINT blood_pg_change; RELEASE SAVEPOINT blood_pg_change" }
         let _ = c.simple_query(if own { "BEGIN" } else { "SAVEPOINT blood_pg_change" })?
-        let rows: Vec<Vec<Option<str>>> = []
-        for result in c.simple_query(sql)? { rows = to_rows(result.rows) }
-        if rows.len() == 1 {
-            let _ = c.simple_query(if own { "COMMIT" } else { "RELEASE SAVEPOINT blood_pg_change" })?
-            return .Changed(rows[0].clone())
+        let done: Vec<Vec<Option<str>>> = []
+        while at < steps.len() {
+            let rows: Vec<Vec<Option<str>>> = []
+            for result in c.simple_query(steps[at])? { rows = to_rows(result.rows) }
+            if rows.len() != 1 {
+                let _ = c.simple_query(undo)?
+                return .Missed(at)
+            }
+            done.push(rows[0].clone())
+            at += 1
         }
-        let _ = c.simple_query(if own { "ROLLBACK" } else { "ROLLBACK TO SAVEPOINT blood_pg_change" })?
-        Msg.Changed([])
+        let _ = c.simple_query(if own { "COMMIT" } else { "RELEASE SAVEPOINT blood_pg_change" })?
+        Msg.Applied(done)
     } catch {
         e => {
-            if !c.is_closed() && !(c.tx_status() is .Idle) { let _ = try c.simple_query(if own { "ROLLBACK" } else { "ROLLBACK TO SAVEPOINT blood_pg_change" }) }
-            Msg.Failed(explain(e, "", std.u64.MAX))
+            let which = if steps.len() > 1 && at < steps.len() { "Change ${at + 1} of ${steps.len()} failed, so none was made. " } else { "" }
+            if !c.is_closed() && !(c.tx_status() is .Idle) { let _ = try c.simple_query(undo) }
+            Msg.Failed("$which${explain(e, "", std.u64.MAX)}")
         }
     }
 }
@@ -442,7 +465,17 @@ priv fn do_job(mut c: pg.Conn, mut cursor: Cursor, job: Job, stop: std.sync.Atom
                 Msg.Failed(explain(e, sql, shift, lead))
             }
         },
-        .Change { sql } => change_row(mut c, mut cursor, sql),
+        .Apply { steps } => apply_steps(mut c, mut cursor, steps),
+        .Facts { table, goal } => try {
+            let rows: Vec<Vec<Option<str>>> = []
+            for result in c.simple_query(facts_sql(table))? { rows = to_rows(result.rows) }
+            .Facts { table, goal, facts: read_facts(rows) }
+        } catch {
+            e => {
+                abandon(mut c, mut cursor)
+                Msg.Failed(explain(e, "", std.u64.MAX))
+            }
+        },
         .Peek { path, schema, name } => peek(path, schema, name),
         .Import { path, sql } => import(mut c, mut cursor, path, sql, stop),
         .Plan { sql, lead, run } => {

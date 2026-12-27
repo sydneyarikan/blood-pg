@@ -150,9 +150,17 @@ pub struct App {
     pub watch_problem: str = ""
     pub looking: bool = false
     pub looked_ns: u64 = 0
-    /// The cell being changed, and its new text.
-    pub change: Option<Change> = .None
+    /// The new text of the cell being changed, and whether it is to be NULL instead.
+    pub change_null: bool = false
     pub change_text: tui.TextInputState = tui.TextInputState.multiline()
+    /// The new row being filled in.
+    pub form: Option<RowForm> = .None
+    /// A change whose SQL is on screen, waiting for the user to agree.
+    pub review: Option<Edit> = .None
+    /// Changes collected to run together, and those that are running now.
+    pub edits: Vec<Edit> = []
+    pub applying: Vec<Edit> = []
+    pub applying_all: bool = false
     /// Work for `main`: text for the clipboard with what it is, a named query to keep or forget,
     /// and work for the connection that watches the server.
     pub copied: Option<(str, str)> = .None
@@ -241,7 +249,7 @@ priv fn cut_grids(mut a: App) {
 // Nothing is run here. The job goes into `a.jobs`, and `pass_on` in `main.blood` sends it off once the
 // key has been dealt with.
 priv fn start(mut a: App, move job: Job) {
-    if job is .Run { .. } | .Change { .. } | .Import { .. } | .Plan { .. } { cut_grids(mut a) }
+    if job is .Run { .. } | .Apply { .. } | .Import { .. } | .Plan { .. } { cut_grids(mut a) }
     a.job_tab = a.tab
     a.busy = true
     a.started_ns = a.now_ns
@@ -583,7 +591,7 @@ priv fn changes_tables(tag: str) -> bool { tag.contains("CREATE") || tag.contain
 pub fn update(mut a: App, move msg: Msg) -> tui.Action {
     // What a job brings belongs to the tab that asked for it.
     let home = a.tab
-    let elsewhere = a.job_tab != home && msg is .Result(_) | .Page { .. } | .Exported { .. } | .ExportExists | .ExportFailed { .. } | .Failed(_) | .Changed(_)
+    let elsewhere = a.job_tab != home && msg is .Result(_) | .Page { .. } | .Exported { .. } | .ExportExists | .ExportFailed { .. } | .Failed(_) | .Applied(_) | .Missed(_)
     // The question about replacing a file needs its result on screen.
     let stay = msg is .ExportExists
     if elsewhere {
@@ -660,9 +668,11 @@ priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
             // The cursor is gone, so there is no next page either.
             a.grid.more = false
             say(mut a, why, true)
+            reopen_form(mut a)
         },
         .Idle(tx) => {
             a.busy = false
+            a.applying = []
             a.exporting = false
             a.tx = tx
             a.warned = false
@@ -700,7 +710,12 @@ priv fn take_news(mut a: App, move msg: Msg) -> tui.Action {
         .PickSuggestion(row) => accept(mut a, row),
         .PickTab(i) => visit(mut a, i),
         .PickPanel(row) => pick_panel(mut a, row),
-        .Changed(value) => finish_change(mut a, value),
+        .Applied(rows) => finish_apply(mut a, rows),
+        .Missed(at) => {
+            say(mut a, "${if a.applying.len() > 1 { "None of the changes was made: number ${at + 1} did not find its row." } else { "Nothing was changed:" }} The row is gone, or someone else has changed it. Run the query again to see.", true)
+            reopen_form(mut a)
+        },
+        .Facts { table, goal, facts } => take_facts(mut a, table, goal, facts),
         .Peeked { path, schema, name, columns, between } => {
             let .Some(o) = a.catalog.named(schema, name) else {
                 say(mut a, "$schema.$name is not known. Press r to read the tables again.", true)
@@ -758,9 +773,9 @@ priv fn describe(mut a: App) {
 }
 
 priv fn quit(mut a: App) -> tui.Action {
-    if a.tx is .None || a.warned { return .Quit }
+    if (a.tx is .None && a.edits.is_empty()) || a.warned { return .Quit }
     a.warned = true
-    say(mut a, "A transaction is open, and quitting rolls it back. Quit again to do so, or run COMMIT.", true)
+    say(mut a, if a.tx is .None { "${counted(a.edits.len())} collected but not saved. Quit again to lose them, or press w outside the editor to look at them." } else { "A transaction is open, and quitting rolls it back. Quit again to do so, or run COMMIT." }, true)
     .Redraw
 }
 
@@ -803,7 +818,10 @@ pub fn come_back(mut a: App) {
     a.confirm = .None
     a.copying = false
     a.filling = .None
-    a.change = .None
+    // Collected changes stay: they name their rows by key, so they fit the new connection too.
+    a.review = .None
+    a.form = .None
+    a.applying = []
     a.watched = []
     a.looking = false
     a.asides = []
@@ -853,6 +871,12 @@ priv fn side_key(mut a: App, ev: terminal.Event) -> tui.Action {
         describe(mut a)
     } else if hit(ev, 'i') {
         ask_import(mut a)
+    } else if hit(ev, 'a') {
+        begin_row(mut a)
+    } else if hit(ev, 'g') {
+        begin_fill(mut a)
+    } else if hit(ev, 'w') {
+        open_edits(mut a)
     } else if hit(ev, 'r') {
         if !a.busy { start(mut a, .Tables) }
     } else if !a.side_table.handle_key(ev, a.side.len(), a.side_rows) {
@@ -867,6 +891,10 @@ priv fn grid_key(mut a: App, ev: terminal.Event) -> tui.Action {
         a.record_top = 0
     } else if hit(ev, 'x') && !a.grid.columns.is_empty() {
         ask_export(mut a)
+    } else if hit(ev, 'a') {
+        begin_row(mut a)
+    } else if hit(ev, 'w') {
+        open_edits(mut a)
     } else if cell_key(mut a, ev) {
         return .Redraw
     } else if hit(ev, 's') {
@@ -1020,8 +1048,11 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
                 narrow(mut a)
                 return .Redraw
             }
-            if a.panel is .Change && a.confirm is .None {
-                let _ = a.change_text.paste(text)
+            if (a.panel is .Change || a.panel is .NewRow) && a.review is .None {
+                if a.panel is .NewRow { paste_form(mut a, terminal.sanitize(text)) } else {
+                    let _ = a.change_text.paste(text)
+                    a.change_null = false
+                }
                 return .Redraw
             }
             if !(a.pane is .Editor) || a.past_open || asking(a) || !(a.panel is .None) { return .None }
@@ -1055,7 +1086,10 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
         a.past_table = tui.kit.TableState {}
         return .Redraw
     }
+    // In these panels, letters are part of a text or an answer.
+    if a.review is .Some(_) && a.panel is .Change | .NewRow | .Review { return review_key(mut a, ev) }
     if a.panel is .Change { return change_key(mut a, ev) }
+    if a.panel is .NewRow { return row_form_key(mut a, ev) }
     if is_function_key(ev) || hit(ev, 'r', terminal.MOD_CTRL) {
         a.past_open = false
         return function_key(mut a, ev)

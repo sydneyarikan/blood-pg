@@ -1,0 +1,269 @@
+/// Changes to rows, as data: a changed row, a deleted one, or a new one.
+///
+/// An [[Edit]] does nothing by itself. It remembers which row of which table is meant and what should
+/// happen to it. [[Edit.sql]] writes the statement, [[collect]] adds it to a list of changes that will
+/// run together, and [[show_applied]] brings the rows on screen up to date afterwards.
+///
+/// Nothing here knows about keys, drawing or the network. That makes it the easiest file of this
+/// folder to read first. `edit_screen.blood` has the panels, and `fill.blood` makes test data.
+namespace blood_pg
+
+/// One column of a row that gets a new value.
+// `.None` is NULL here, as everywhere in this program.
+pub struct CellChange {
+    /// PostgreSQL's number for the column in its table.
+    pub number: u64
+    pub name: str
+    pub old: Option<str>
+    pub new: Option<str>
+}
+
+/// One column of a primary key, with the value that the row has in it.
+pub struct KeyPart { pub number: u64, pub name: str, pub value: str }
+
+// Each case carries only what it needs. A deleted row needs nothing more than its key, which is in
+// `Edit` itself.
+pub enum EditKind {
+    Update(Vec<CellChange>)
+    Delete
+    /// The columns that get a value. All others get their default.
+    Insert(Vec<(str, Option<str>)>)
+}
+
+pub struct Edit {
+    /// PostgreSQL's number for the table.
+    pub table: u32
+    /// The table's name as it is written in SQL, and as people read it.
+    pub place: str
+    pub name: str
+    /// Which row it is. Empty for a new one.
+    pub keys: Vec<KeyPart> = []
+    pub kind: EditKind
+}
+
+priv fn value_text(value: Option<str>) -> str { match value { .Some(text) => literal(text), .None => "NULL" } }
+
+/// The statement that does it. Each one returns the rows it touched, which is how `apply_steps` in
+/// `db.blood` knows whether it was exactly one.
+pub fn Edit.sql(e: Edit) -> str {
+    let row: Vec<str> = []
+    for k in e.keys { row.push("${quoted(k.name)} = ${literal(k.value)}") }
+    match e.kind {
+        .Update(cells) => {
+            let sets: Vec<str> = []
+            for c in cells {
+                sets.push("${quoted(c.name)} = ${value_text(c.new)}")
+                // Only if the cell still holds what the screen shows. `format` writes a value just as results
+                // show it, also for types that cannot be compared with `=`.
+                row.push(match c.old { .Some(old) => "pg_catalog.format('%s', ${quoted(c.name)}) = ${literal(old)}", .None => "${quoted(c.name)} IS NULL" })
+            }
+            "UPDATE ${e.place}\nSET ${std.text.join(sets, ",\n    ")}\nWHERE ${std.text.join(row, "\n  AND ")}\nRETURNING *"
+        },
+        .Delete => "DELETE FROM ${e.place}\nWHERE ${std.text.join(row, "\n  AND ")}\nRETURNING *",
+        .Insert(cells) => {
+            if cells.is_empty() { return "INSERT INTO ${e.place} DEFAULT VALUES\nRETURNING *" }
+            let names: Vec<str> = []
+            let values: Vec<str> = []
+            for (name, value) in cells {
+                names.push(quoted(name))
+                values.push(value_text(value))
+            }
+            "INSERT INTO ${e.place} (${std.text.join(names, ", ")})\nVALUES (${std.text.join(values, ", ")})\nRETURNING *"
+        },
+    }
+}
+
+/// A value short enough for a list.
+priv fn short(value: Option<str>) -> str { match value { .Some(text) => if text.is_empty() { "an empty text" } else { one_line(text) }, .None => "NULL" } }
+
+/// What it does, on one line and in plain words.
+pub fn Edit.told(e: Edit) -> str {
+    let row: Vec<str> = []
+    for k in e.keys { row.push("${k.name} ${k.value}") }
+    let which = "${e.name}, ${std.text.join(row, ", ")}"
+    match e.kind {
+        .Update(cells) => {
+            let parts: Vec<str> = []
+            for c in cells { parts.push("${c.name}: ${short(c.old)} → ${short(c.new)}") }
+            "$which · ${std.text.join(parts, " · ")}"
+        },
+        .Delete => which,
+        .Insert(cells) => {
+            let parts: Vec<str> = []
+            for (name, value) in cells { parts.push("$name: ${short(value)}") }
+            "${e.name} · ${if parts.is_empty() { "only defaults" } else { std.text.join(parts, " · ") }}"
+        },
+    }
+}
+
+/// Which row of which table the selected cell belongs to, as an [[Edit]] that deletes it.
+// This is written to be careful rather than clever: each `.Err` is a case where the wrong row could be
+// hit. `apply_steps` in `db.blood` then also checks that every statement touched exactly one row.
+pub fn row_edit(cat: Catalog, g: Grid) -> Result<Edit, str> {
+    let .Some(r) = g.at() else { return .Err("There is no row to change") }
+    if g.column >= g.columns.len() { return .Err("There is no row to change") }
+    let c = g.columns[g.column]
+    let found: Option<u64> = if c.table == 0 { .None } else { cat.relation(c.table) }
+    let .Some(o) = found else { return .Err("${c.name} does not come straight from a table, so it cannot be changed here") }
+    let table = cat.objects[o].clone()
+    if !table.detail.ends_with("table") { return .Err("${table.name} is a ${table.detail}; only tables can be changed here") }
+    let numbers = cat.keys.lookup(c.table) ?? []
+    if numbers.is_empty() { return .Err("${table.name} has no primary key, so its rows cannot be told apart") }
+    if place_of(g, c.table, c.number).is_err() { return .Err("${table.name} is in this result more than once, so the row is not certain") }
+    let keys: Vec<KeyPart> = []
+    for n in numbers {
+        let name = table.column(n) ?? "?"
+        let at = match place_of(g, c.table, n) {
+            .Ok(at) => at,
+            .Err(twice) => return .Err(if twice { "${table.name} is in this result more than once, so the row is not certain" } else { "The result needs the primary key too: add $name to the query" }),
+        }
+        let .Some(value) = g.rows[r][at].clone() else { return .Err("This row has no $name, so it is not a row of ${table.name}") }
+        keys.push(KeyPart { number: n, name, value })
+    }
+    .Ok(Edit { table: c.table, place: full_name(table), name: table.name.clone(), keys, kind: .Delete })
+}
+
+/// The change of the selected cell to `value`, and nothing else.
+pub fn cell_edit(cat: Catalog, g: Grid, value: Option<str>) -> Result<Edit, str> {
+    // Finding the row is the same work for both, so this takes the deletion and changes what it does.
+    match row_edit(cat, g) {
+        .Err(why) => .Err(why.clone()),
+        .Ok(found) => {
+            let e = found.clone()
+            let c = g.columns[g.column]
+            let name: Option<str> = match cat.relation(c.table) { .Some(o) => cat.objects[o].column(c.number), .None => .None }
+            let .Some(known) = name else { return .Err("The columns of ${e.name} have changed; press r in the table list") }
+            e.kind = .Update([CellChange { number: c.number, name: known, old: g.cell(), new: value.clone() }])
+            .Ok(e)
+        },
+    }
+}
+
+/// Whether both mean the same row.
+priv fn same_row(a: Edit, b: Edit) -> bool {
+    if a.table != b.table || a.keys.is_empty() || a.keys.len() != b.keys.len() { return false }
+    for i in 0..a.keys.len() { if a.keys[i].number != b.keys[i].number || a.keys[i].value != b.keys[i].value { return false } }
+    true
+}
+
+/// Where the collected change of this row is in `edits`, whether it changes or deletes it.
+pub fn edit_of_row(edits: Vec<Edit>, row: Edit) -> Option<u64> {
+    for i in 0..edits.len() { if same_row(edits[i], row) { return .Some(i) } }
+    .None
+}
+
+/// Adds `e` to the collected changes. A row is in the list only once: two changed cells of the same row
+/// become one `UPDATE`, and a deleted row needs no other change.
+pub fn collect(mut edits: Vec<Edit>, e: Edit) {
+    let .Some(i) = edit_of_row(edits, e) else {
+        edits.push(e.clone())
+        return
+    }
+    let merged = e.clone()
+    // `if … is` takes the fields out only when it is that case. Here both must be updates.
+    if e.kind is .Update(fresh) { if edits[i].kind is .Update(before) {
+        let cells = before.clone()
+        for f in fresh {
+            let known = false
+            for c in 0..cells.len() {
+                if cells[c].number == f.number {
+                    // Keep the oldest value, because that is what the server still has.
+                    cells[c].new = f.new.clone()
+                    known = true
+                }
+            }
+            if !known { cells.push(f.clone()) }
+        }
+        // Changed back to what it was: nothing left to do.
+        cells.retain { c => c.old != c.new }
+        merged.kind = .Update(cells)
+    } }
+    let idle = match merged.kind { .Update(cells) => cells.is_empty(), _ => false }
+    if idle { let _ = try edits.remove(i) } else { edits[i] = move merged }
+}
+
+/// Where the key columns of `e` are in the result, or nothing if the result cannot show its row.
+pub fn key_places(g: Grid, e: Edit) -> Option<Vec<u64>> {
+    if e.keys.is_empty() { return .None }
+    let out: Vec<u64> = []
+    for k in e.keys { match place_of(g, e.table, k.number) { .Ok(at) => out.push(at), .Err(_) => return .None } }
+    .Some(out)
+}
+
+/// Whether row `r` of the result is the one that `e` is about. `places` comes from [[key_places]].
+pub fn is_row(g: Grid, r: u64, e: Edit, places: Vec<u64>) -> bool {
+    for i in 0..places.len() { if g.rows[r][places[i]] != .Some(e.keys[i].value.clone()) { return false } }
+    true
+}
+
+/// Brings a result up to date after `edits` ran. `rows` are the rows that the server returned, one for
+/// each, with all columns of the table. Says whether everything could be shown.
+pub fn show_applied(mut g: Grid, cat: Catalog, edits: Vec<Edit>, rows: Vec<Vec<Option<str>>>) -> bool {
+    let complete = true
+    let gone: Set<u64> = Set.new()
+    let added: Vec<Vec<Option<str>>> = []
+    // First all rows are found, and only then removed or added, so that their numbers stay right.
+    for n in 0..edits.len() {
+        let e = edits[n]
+        let .Some(o) = cat.relation(e.table) else {
+            complete = false
+            continue
+        }
+        // `RETURNING *` gives the columns in the table's order, and so does the catalog.
+        let fields = cat.objects[o].fields.clone()
+        if n >= rows.len() || rows[n].len() != fields.len() {
+            complete = false
+            continue
+        }
+        if e.kind is .Insert(_) {
+            // A new row fits only into a result made of this one table, and at its end.
+            if only_table(g) != e.table { continue }
+            if g.more || g.cut || g.total is .Some(_) {
+                complete = false
+                continue
+            }
+            let row: Vec<Option<str>> = []
+            for c in g.columns { for f in 0..fields.len() { if fields[f].number == c.number { row.push(rows[n][f].clone()) } } }
+            if row.len() == g.columns.len() { added.push(move row) } else { complete = false }
+            continue
+        }
+        let .Some(places) = key_places(g, e) else { continue }
+        for r in 0..g.rows.len() {
+            if !is_row(g, r, e, places) { continue }
+            if e.kind is .Delete {
+                let _ = gone.insert(r)
+                continue
+            }
+            // All columns, because a trigger or a generated column may have changed others too.
+            for c in 0..g.columns.len() {
+                if g.columns[c].table != e.table { continue }
+                for f in 0..fields.len() { if fields[f].number == g.columns[c].number { g.rows[r][c] = rows[n][f].clone() } }
+            }
+        }
+    }
+    if !gone.is_empty() { drop_rows(mut g, gone) }
+    for row in move added {
+        g.view.push(g.rows.len())
+        g.rows.push(move row)
+    }
+    complete
+}
+
+/// Takes rows out of a result.
+priv fn drop_rows(mut g: Grid, gone: Set<u64>) {
+    // `moved[r]` is the new number of row `r`, because all rows after a removed one move up.
+    let moved: Vec<u64> = []
+    let kept: Vec<Vec<Option<str>>> = []
+    let old = std.mem.replace(mut g.rows, [])
+    let r: u64 = 0
+    for row in move old {
+        moved.push(kept.len())
+        if !gone.contains(r) { kept.push(move row) }
+        r += 1
+    }
+    let view: Vec<u64> = []
+    for v in g.view { if !gone.contains(v) { view.push(moved[v]) } }
+    g.view = move view
+    g.rows = move kept
+    if g.total is .Some(all) { g.total = .Some(if all > gone.len() { all - gone.len() } else { 0 }) }
+}
