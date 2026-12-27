@@ -1,0 +1,67 @@
+/// Tests for the question before changing all rows, and for the colours of connections.
+namespace blood_pg
+
+priv fn swept(sql: str) -> str {
+    let out: Vec<str> = []
+    for s in sweeps(sql) { out.push("${if s.deletes { "delete" } else { "update" }} ${s.table}") }
+    std.text.join(out, ", ")
+}
+
+test "changes of all rows are found" {
+    assert swept("DELETE FROM customers") == "delete customers"
+    assert swept("update only shop.\"Order Items\" set a = 1;") == "update shop.Order Items"
+    assert swept("select 1; delete from a; update b set c = 2 where d; update e set f = (select g from h where i = 1)") == "delete a, update e"
+    assert swept("with gone as (delete from a returning *) update b set c = 1 where d in (select d from gone)") == "delete a"
+    assert swept("with x as (select * from a where b) delete from c using x") == "delete c"
+    assert swept("explain (analyze) delete from a") == "delete a" && swept("explain analyze update a set b = 1") == "update a"
+    // Words in texts and comments do not count.
+    assert swept("delete from a -- where b\n") == "delete a" && swept("update a set b = ' where '") == "update a"
+}
+
+test "everything else runs without a question" {
+    for sql in [
+        "delete from a where b", "explain delete from a", "select * from a for update", "insert into a values (1) on conflict (b) do update set c = 1",
+        "create trigger t before update on a for each row execute function f()", "with x as (select 1) select * from a for no key update",
+        "with x as (select 1) merge into a using x on true when matched then update set b = 1", "select 'delete from a'", "grant update on a to b", "with x as (update a set b = 1 where c returning *) select * from x", "",
+    ] { assert swept(sql) == "" }
+}
+
+test "the question says whether there is a way back" {
+    assert opens_transaction("begin; delete from a") && opens_transaction("select 1; START TRANSACTION; delete from a")
+    assert !opens_transaction("delete from a; begin") && !opens_transaction("begin; commit; delete from a")
+    assert (sweep_question(sweeps("delete from a; delete from b"), true) ?? "") == "No WHERE: this deletes ALL rows of a, and 1 more like it. Only ROLLBACK undoes it. Run it?"
+}
+
+test "the editor asks first, and n runs nothing" {
+    let a = sample()
+    write(mut a, "delete from customers")
+    let jobs = a.jobs.len()
+    let _ = press(mut a, 'r', terminal.MOD_CTRL)
+    assert a.jobs.len() == jobs && screen(mut a, 100, 30).contains("No WHERE: this deletes ALL rows of customers. There is no undo. Run it?")
+    let _ = press(mut a, 'n')
+    assert a.jobs.len() == jobs && a.confirm is .None && a.note == "Nothing was run."
+    let _ = press(mut a, 'r', terminal.MOD_CTRL)
+    let _ = press(mut a, 'y')
+    assert asked(a) == "delete from customers"
+}
+
+test "each connection keeps its colour" {
+    let p = Picker { list: [shop()] }
+    let _ = tap(mut p, 'o')
+    assert p.changed && p.list[0].color == "red" && shown(mut p, 100, 24).contains("█")
+    for _i in 0..6u64 { let _ = tap(mut p, 'o') }
+    assert p.list[0].color == ""
+    // The form has it too, as its last field.
+    let _ = tap(mut p, 'e')
+    let _ = tap(mut p, terminal.KEY_UP)
+    let _ = tap(mut p, ' ')
+    let _ = tap(mut p, terminal.KEY_ENTER)
+    assert p.list[0].color == "red"
+    provide { std.sys.MemFs } {
+        assert colors_path("/c/connections.json") == "/c/colors.json" && load_colors("/c/colors.json").is_empty()
+        assert store_colors("/c/colors.json", [Colored { name: "a", color: "blue" }]) is .None
+        assert load_colors("/c/colors.json") == [Colored { name: "a", color: "blue" }]
+    }
+    for name in TINTS { assert (tint(name) is .None) == name.is_empty() }
+    assert tint("pink") is .None && next_tint("pink") == ""
+}

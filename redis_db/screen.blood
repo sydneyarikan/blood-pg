@@ -27,6 +27,7 @@ pub struct RedisApp {
     /// For the history, without the password.
     pub address: str = ""
     pub read_only: bool = false
+    pub color: str = ""
     pub version: str = ""
     /// Redis' number for our connection, to cancel a command that waits.
     pub id: i64 = 0
@@ -651,11 +652,11 @@ pub fn draw_redis(mut r: RedisApp, mut v: tui.View<RedisMsg>) {
     let side = if both { std.num.clamp(cols * 2 / 5, 30, 60) } else { cols }
     let room = if both { cols - side } else { cols }
     v.col(width: .Fill, height: .Fill) { mut v =>
-        v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { v =>
-            v.text("blood-pg", foreground: th.accent.foreground, bold: true)
-            v.text_untrusted("${r.place} · database ${r.db}", width: .Fill, height: .fixed(1), foreground: th.text.foreground, cut: .Middle)
-            if r.read_only { v.text("READ-ONLY", foreground: th.ok.foreground, bold: true) }
-            v.text_untrusted("Redis ${r.version}", height: .fixed(1), foreground: th.quiet.foreground)
+        v.row(width: .Fill, height: .fixed(1), gap: 1, background: match tint(r.color) { .Some(t) => t.back, .None => th.raised }, padding: .x(1)) { v =>
+            v.text("blood-pg", foreground: on_tint(r.color, th.accent.foreground), bold: true)
+            v.text_untrusted("${r.place} · database ${r.db}", width: .Fill, height: .fixed(1), foreground: on_tint(r.color, th.text.foreground), cut: .Middle)
+            if r.read_only { v.text("READ-ONLY", foreground: on_tint(r.color, th.ok.foreground), bold: true) }
+            v.text_untrusted("Redis ${r.version}", height: .fixed(1), foreground: on_tint(r.color, th.quiet.foreground))
         }
         v.row(width: .Fill, height: .Fill) { mut v =>
             if both || r.pane is .Keys { draw_keys(r, side.to_u16(), mut v) }

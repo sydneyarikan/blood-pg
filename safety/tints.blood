@@ -1,0 +1,63 @@
+/// A colour for each connection, so that you always see where you are. Red for production is a good start.
+///
+/// The colour fills the top line of the screen. Its name is saved: for saved connections in `Saved.color`,
+/// and for databases found in Docker, which are saved nowhere else, in a file of its own, `colors.json`.
+namespace blood_pg
+
+/// The names, in the order that the key goes through them. The first means no colour.
+pub const TINTS: [str; 7] = ["", "red", "orange", "yellow", "green", "blue", "purple"]
+
+/// The colour behind the top line, and one for the text on it.
+pub struct Tint { pub back: tui.Color, pub front: tui.Color }
+
+/// Nothing for no colour, or for a name that somebody mistyped in the file.
+// `0xB3261E` is a number written in base 16. Two digits each say how much red, green and blue there is.
+pub fn tint(name: str) -> Option<Tint> {
+    let back: u32 = if name == "red" { 0xB3261E } else if name == "orange" { 0xB85500 } else if name == "yellow" { 0xF2C200 }
+        else if name == "green" { 0x1E7B34 } else if name == "blue" { 0x1F5FBF } else if name == "purple" { 0x7A3DB8 } else { return .None }
+    // Black can be read on yellow, and white on all the others.
+    .Some(Tint { back: tui.Color.hex(back), front: tui.Color.hex(if name == "yellow" { 0x000000 } else { 0xFFFFFF }) })
+}
+
+pub fn next_tint(name: str) -> str {
+    for i in 0..TINTS.len() { if TINTS[i] == name { return TINTS[(i + 1) % TINTS.len()].clone() } }
+    ""
+}
+
+/// `usual`, or the colour for text on a tinted line, where red or green letters could not be read.
+pub fn on_tint(name: str, usual: tui.Color) -> tui.Color { match tint(name) { .Some(t) => t.front, .None => usual } }
+
+/// The colour of one database from Docker.
+@derive(std.Json, Eq)
+pub struct Colored { pub name: str, pub color: str }
+
+@derive(std.Json)
+priv struct ColorFile { colors: Vec<Colored> }
+
+/// The colour in `list` for the database called `name`, or empty.
+pub fn color_of(list: Vec<Colored>, name: str) -> str {
+    for c in list { if c.name == name { return c.color.clone() } }
+    ""
+}
+
+/// Where these are kept: beside the saved connections.
+pub fn colors_path(connections: str) -> str { std.path.join(std.path.parent(connections) ?? ".", "colors.json") }
+
+/// Reads the colours. A file that is missing or damaged means none, which does no harm.
+pub fn load_colors(path: str) -> Vec<Colored> needs { std.sys.Fs } {
+    try {
+        std.json.decode<ColorFile>(std.sys.Fs.read_text(path)?)?.colors.clone()
+    } catch { _ => [] }
+}
+
+/// Saves the colours, and says what went wrong if it fails.
+pub fn store_colors(path: str, list: Vec<Colored>) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write(path, std.bytes.of_str("${std.json.format_pretty(std.json.encode(ColorFile { colors: list.clone() }))?}\n"))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => Option.Some("cannot save $path: $kind"),
+        std.json.Bad { .. } => Option.Some("cannot save $path"),
+    }
+}

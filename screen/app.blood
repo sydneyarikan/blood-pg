@@ -59,6 +59,8 @@ pub struct App {
     pub place: str
     /// Whether this connection was opened read-only.
     pub read_only: bool = false
+    /// The colour of this connection, or empty.
+    pub color: str = ""
     pub version: str = ""
     pub pid: u32 = 0
     pub pane: Pane = .Editor
@@ -437,6 +439,11 @@ priv fn launch(mut a: App, sql: str, lead: str, how: How) {
     match how {
         .Run => {
             a.panel = .None
+            // A forgotten WHERE changes every row, so ask before that.
+            if sweep_question(sweeps(sql), !(a.tx is .None) || opens_transaction(sql)) is .Some(question) {
+                a.confirm = .Some(Confirm { kind: .Sweep { sql: sql.clone(), lead: lead.clone() }, text: question.clone() })
+                return
+            }
             run_query(mut a, sql, "query", lead)
         },
         .Plan => {

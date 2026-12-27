@@ -75,18 +75,18 @@ pub fn draw_code(lines: Vec<str>, mut v: tui.View<Msg>) {
 // `a: App` without `mut`: drawing the header can look at the state, but not change it.
 priv fn draw_header(a: App, wide: bool, mut v: tui.View<Msg>) {
     let th = v.theme()
-    v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(PAD)) { v =>
-        v.text("blood-pg", foreground: th.accent.foreground, bold: true)
-        v.text_untrusted(a.place, width: .Fill, height: .fixed(1), foreground: th.text.foreground, cut: .Middle)
-        if a.unread > 0 { v.text("${a.unread} new ${if a.unread == 1 { "message" } else { "messages" }} (^L)", foreground: th.accent.foreground, bold: true) }
-        if a.read_only { v.text("READ-ONLY", foreground: th.ok.foreground, bold: true) }
+    v.row(width: .Fill, height: .fixed(1), gap: 1, background: match tint(a.color) { .Some(t) => t.back, .None => th.raised }, padding: .x(PAD)) { v =>
+        v.text("blood-pg", foreground: on_tint(a.color, th.accent.foreground), bold: true)
+        v.text_untrusted(a.place, width: .Fill, height: .fixed(1), foreground: on_tint(a.color, th.text.foreground), cut: .Middle)
+        if a.unread > 0 { v.text("${a.unread} new ${if a.unread == 1 { "message" } else { "messages" }} (^L)", foreground: on_tint(a.color, th.accent.foreground), bold: true) }
+        if a.read_only { v.text("READ-ONLY", foreground: on_tint(a.color, th.ok.foreground), bold: true) }
         match a.tx {
             .None => {},
-            .Open => v.text("IN TRANSACTION", foreground: th.warn.foreground, bold: true),
-            .Broken => v.text("TRANSACTION FAILED, RUN ROLLBACK", foreground: th.danger.foreground, bold: true),
+            .Open => v.text("IN TRANSACTION", foreground: on_tint(a.color, th.warn.foreground), bold: true),
+            .Broken => v.text("TRANSACTION FAILED, RUN ROLLBACK", foreground: on_tint(a.color, th.danger.foreground), bold: true),
         }
         // Without the distribution's own build name.
-        if !a.version.is_empty() && wide { v.text_untrusted("PostgreSQL ${a.version.split(" ")[0]}", height: .fixed(1), foreground: th.quiet.foreground) }
+        if !a.version.is_empty() && wide { v.text_untrusted("PostgreSQL ${a.version.split(" ")[0]}", height: .fixed(1), foreground: on_tint(a.color, th.quiet.foreground)) }
     }
 }
 

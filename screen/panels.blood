@@ -46,6 +46,8 @@ pub enum ConfirmKind {
     Stop(u32)
     /// Throw away all collected changes.
     DropEdits
+    /// Run this, although it changes all rows of a table.
+    Sweep { sql: str, lead: str }
 }
 
 pub struct Confirm { pub kind: ConfirmKind, pub text: str }
@@ -207,6 +209,7 @@ priv fn agree(mut a: App, kind: ConfirmKind) {
             start(mut a, .Import { path: path.clone(), sql: sql.clone() })
         },
         .Stop(pid) => a.asides.push(.Stop(pid)),
+        .Sweep { sql, lead } => run_query(mut a, sql, "query", lead),
         .DropEdits => {
             a.edits = []
             if a.panel is .Edits { close_panel(mut a) }
@@ -227,6 +230,7 @@ priv fn ask_key(mut a: App, ev: terminal.Event) -> tui.Action {
             agree(mut a, c.kind)
         } else if code == 'n' || code == terminal.KEY_ESCAPE {
             a.confirm = .None
+            if c.kind is .Sweep { .. } { say(mut a, "Nothing was run.", false) }
         }
     } else if a.ask.clone() is .Some(ask) {
         if code == terminal.KEY_ESCAPE {

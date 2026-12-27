@@ -110,7 +110,7 @@ priv enum Ended { Status(u8), Unreachable(str), Switch }
 /// Works with one database until the user leaves it. `kept` holds the screens left earlier.
 // `needs` above is long because this function holds the whole program together. The functions it
 // calls ask for much less.
-priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, mut kept: Vec<App>) -> Ended
+priv fn show_screen(config: pg.Config, name: str, read_only: bool, color: str, script: str, mut kept: Vec<App>) -> Ended
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     // The tick keeps the time of a running query moving.
@@ -143,6 +143,7 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
     }
     app.place = if name.is_empty() { address.clone() } else { "$name · $address" }
     app.read_only = read_only
+    app.color = color.clone()
     if !script.is_empty() { bring(mut app, script) }
     if history_path() is .Some(path) {
         match load_history(path, address) {
@@ -241,7 +242,7 @@ priv fn pass_redis(mut r: RedisApp, jobs: std.sync.Channel<RedisJob>, stop: std.
 
 /// Works with one Redis database until the user leaves it. It has the same parts as `show_screen`:
 /// queues, tasks that work in the background, and the loop of the screen.
-priv fn show_redis(config: redis.Config, name: str, read_only: bool) -> Ended
+priv fn show_redis(config: redis.Config, name: str, read_only: bool, color: str) -> Ended
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     let run = tui.RunConfig { title: "blood-pg", tick_ms: 100 }
@@ -257,7 +258,7 @@ priv fn show_redis(config: redis.Config, name: str, read_only: bool) -> Ended
     let waker = wake.waker()
     let address = "redis://${config.host}:${config.port}"
     // `pending: 0`: the first job is ordered once the server has answered.
-    let r = RedisApp { place: if name.is_empty() { address.clone() } else { "$name · $address" }, address, read_only, db: config.db }
+    let r = RedisApp { place: if name.is_empty() { address.clone() } else { "$name · $address" }, address, read_only, color: color.clone(), db: config.db }
     if history_path() is .Some(path) { if load_history(path, r.address) is .Ok(list) { r.past = list.clone() } }
     let stop = std.sync.Atomic.new<bool>(false)
     let status = scope {
@@ -351,6 +352,13 @@ priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
             { mut p, ev, raw =>
                 p.pages.stamp = now_stamp()
                 let action = picker_event(mut p, ev, raw)
+                if p.recolored {
+                    p.recolored = false
+                    if store_colors(colors_path(path), p.colors) is .Some(why) {
+                        p.note = why.clone()
+                        p.failed = true
+                    }
+                }
                 if p.changed {
                     p.changed = false
                     if store_saved(path, p.list) is .Some(why) {
@@ -428,26 +436,27 @@ priv struct Goal {
     config: Target
     name: str
     read_only: bool
+    color: str = ""
     /// SQL to put into the editor.
     script: str = ""
 }
 
 priv fn goal_of(s: Saved) -> Result<Goal, str> needs { std.sys.Env, std.sys.Fs } {
     if s.is_redis() {
-        return match saved_redis(s) { .Ok(config) => .Ok(Goal { config: .Redis(config.clone()), name: s.name.clone(), read_only: s.read_only }), .Err(why) => .Err(why.clone()) }
+        return match saved_redis(s) { .Ok(config) => .Ok(Goal { config: .Redis(config.clone()), name: s.name.clone(), read_only: s.read_only, color: s.color.clone() }), .Err(why) => .Err(why.clone()) }
     }
-    match saved_config(s) { .Ok(config) => .Ok(Goal { config: .Postgres(config.clone()), name: s.name.clone(), read_only: s.read_only }), .Err(why) => .Err(why.clone()) }
+    match saved_config(s) { .Ok(config) => .Ok(Goal { config: .Postgres(config.clone()), name: s.name.clone(), read_only: s.read_only, color: s.color.clone() }), .Err(why) => .Err(why.clone()) }
 }
 
 /// Finds the connection called `name`, among the saved ones and then the running containers.
-priv fn goal_named(name: str, list: Vec<Saved>, docker: Option<Docker>) -> Result<Goal, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn goal_named(name: str, list: Vec<Saved>, colors: Vec<Colored>, docker: Option<Docker>) -> Result<Goal, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     for s in list { if s.name == name { return goal_of(s) } }
     if docker is .Some(d) {
         if list_containers(d, std.sync.Atomic.new<bool>(false)) is .Ok(found) {
             for f in found {
                 if f.name != name { continue }
                 if !(f.state is .Running) { return .Err("$name is not running; run blood-pg to start it from the list") }
-                return if f.problem.is_empty() { goal_of(as_saved(f, false)) } else { .Err("$name: ${f.problem}") }
+                return if f.problem.is_empty() { goal_of(as_saved(f, false, color_of(colors, name))) } else { .Err("$name: ${f.problem}") }
             }
         }
     }
@@ -458,7 +467,7 @@ priv fn goal_named(name: str, list: Vec<Saved>, docker: Option<Docker>) -> Resul
 priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Docker>) -> u8
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
-    let p = Picker { list: list.clone() }
+    let p = Picker { list: list.clone(), colors: load_colors(colors_path(path)) }
     p.pages.folder = std.path.join(std.sys.Env.var("HOME") ?? "", "blood-pg-backups")
     let kept: Vec<App> = []
     // `next` is what to open now. While it is `.None`, the list is shown.
@@ -505,8 +514,8 @@ priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Do
         next = .None
         // This line runs the whole database screen, and comes back when the user leaves it.
         let ended = match goal.config {
-            .Postgres(config) => show_screen(config, goal.name, goal.read_only, goal.script, mut kept),
-            .Redis(config) => show_redis(config, goal.name, goal.read_only),
+            .Postgres(config) => show_screen(config, goal.name, goal.read_only, goal.color, goal.script, mut kept),
+            .Redis(config) => show_redis(config, goal.name, goal.read_only, goal.color),
         }
         match ended {
             .Status(code) => return code,
@@ -565,7 +574,7 @@ priv fn begin(target: str, from_env: bool) -> u8
         }
         first = .Some(Goal { config: .Postgres(config), name: "", read_only: false })
     } else if !target.is_empty() {
-        match goal_named(target, list, docker) {
+        match goal_named(target, list, load_colors(colors_path(path)), docker) {
             .Ok(goal) => first = .Some(goal.clone()),
             .Err(why) => return complain(terminal.sanitize_visible(why)),
         }

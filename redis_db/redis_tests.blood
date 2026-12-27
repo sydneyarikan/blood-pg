@@ -221,6 +221,8 @@ test "a Redis connection can be added by hand" {
     let p = Picker { list: [] }
     let _ = tap(mut p, 'a')
     for c in "cache".chars() { let _ = tap(mut p, c) }
+    // Up from the first field leads to the last, the colour. The type is above it.
+    let _ = tap(mut p, terminal.KEY_UP)
     let _ = tap(mut p, terminal.KEY_UP)
     let _ = tap(mut p, ' ')
     assert shown(mut p, 100, 20).contains("Redis (space: PostgreSQL)")

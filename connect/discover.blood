@@ -325,8 +325,8 @@ pub fn same_place(s: Saved, f: Found) -> bool {
 }
 
 /// `f` as a connection that can be opened or saved.
-pub fn as_saved(f: Found, read_only: bool) -> Saved {
-    Saved { name: f.name.clone(), host: f.host.clone(), port: f.port, user: f.user.clone(), database: f.database.clone(), password: f.password.clone(), read_only, engine: f.engine.clone() }
+pub fn as_saved(f: Found, read_only: bool, color: str = "") -> Saved {
+    Saved { name: f.name.clone(), host: f.host.clone(), port: f.port, user: f.user.clone(), database: f.database.clone(), password: f.password.clone(), read_only, engine: f.engine.clone(), color: color.clone() }
 }
 
 /// All PostgreSQL containers, running or not.

@@ -64,7 +64,9 @@ If something depends on what changes, for example a view on a column whose type 
 
 ## Saved connections
 
-In the list, `a` adds a connection, `e` edits, `w` switches read-only and `d` removes. They are kept in `~/.config/blood-pg/connections.json`, readable only by you. A password is stored there as plain text, unless you name an `.env` file to read it from.
+In the list, `a` adds a connection, `e` edits, `w` switches read-only, `o` changes the colour and `d` removes. They are kept in `~/.config/blood-pg/connections.json`, readable only by you. A password is stored there as plain text, unless you name an `.env` file to read it from.
+
+The colour fills the top line while the connection is open. Give production a red one, for example, and you always see where you are. Databases found in Docker can have one too. Those are kept in `colors.json` beside the connections.
 
 Read-only is a session default that the server enforces. It prevents accidents, but SQL such as `SET default_transaction_read_only = off` can lift it.
 
@@ -91,6 +93,7 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 - **Formatting.** `Ctrl-F` lays out the SQL in the editor: clauses on lines of their own, long lists one item per line. Only spaces and line breaks change, and keywords become capitals if the statement begins with one. `Ctrl-Z` takes it back. Statements such as `CREATE TABLE` are left alone.
 - **Export** writes CSV, JSON, Excel or Markdown, depending on how the file name ends. `Tab` goes through them.
 - **CSV import** adds rows to a table. The first line of the file must name its columns. If any line is wrong, no rows are added.
+- **Forgotten `WHERE`.** Before an `UPDATE` or `DELETE` without `WHERE` runs from the editor, you are asked first, because it changes every row. This looks for the word only: `WHERE true` passes, and `TRUNCATE` and `DROP` run without a question.
 - **Plan** runs the statement to measure it only if it is a single query that reads; anything else is only estimated. A `SELECT` that calls a function with side effects does run.
 - **Table details.** `d` on a table shows its columns, indexes, constraints and triggers, the tables that refer to it, and `CREATE` statements that would make it again. `Enter` on a foreign key goes to the other table. Rights, owners and row security rules are not part of the statements.
 - **Search all tables.** `s` in the table list looks for a text in every column of every table, small tables first. `=text` finds only whole values and respects capitals. It reads all tables completely, so it can take a while on a large database. `Ctrl-C` stops it and keeps what it has found.
@@ -112,6 +115,7 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 | `results/` | what can be done with a result: sorting, copying, CSV, JSON, Excel, plans, charts and the map |
 | `explore/` | looking into a database: table details, search and messages |
 | `writing/` | help with writing SQL: completion and formatting |
+| `safety/` | the question about a missing `WHERE`, and the colours of connections |
 | `storage/` | the files it keeps: saved connections, history and kept queries |
 
 ## Completion

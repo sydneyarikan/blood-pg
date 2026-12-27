@@ -40,6 +40,8 @@ priv const SSL: u64 = 8
 priv const READ_ONLY: u64 = 9
 /// And after that the switch between PostgreSQL and Redis.
 priv const ENGINE: u64 = 10
+/// The last one is the colour.
+priv const COLOR: u64 = 11
 
 /// What to do with a container, once the user has said yes.
 @derive(Copy, Eq, Show)
@@ -49,6 +51,7 @@ pub struct Form {
     pub texts: Vec<str>
     pub read_only: bool
     pub redis: bool = false
+    pub color: str = ""
     pub at: u64 = 0
     /// Which connection this changes; none when it adds one.
     pub changes: Option<u64> = .None
@@ -81,6 +84,9 @@ pub struct Picker {
     pub starting: bool = false
     /// Names of found connections that are to be opened read-only.
     pub guarded: Set<str> = Set.new()
+    /// The colours of found databases. `recolored` tells `main` to save them.
+    pub colors: Vec<Colored> = []
+    pub recolored: bool = false
     /// The connection the user came from, which leaving the list goes back to.
     pub back: str = ""
     /// Leave the program, not only the list.
@@ -117,7 +123,7 @@ pub fn Picker.found_at(p: Picker, row: u64) -> Option<u64> {
 pub fn Picker.target(p: Picker, row: u64) -> Option<Saved> {
     if row < p.list.len() { return .Some(p.list[row].clone()) }
     let .Some(i) = p.found_at(row) else { return .None }
-    .Some(as_saved(p.found[i], p.guarded.contains(p.found[i].name)))
+    .Some(as_saved(p.found[i], p.guarded.contains(p.found[i].name), color_of(p.colors, p.found[i].name)))
 }
 
 /// Opens a row, or asks to start its database first.
@@ -206,7 +212,7 @@ priv fn select_named(mut p: Picker, name: str) {
 priv fn form_of(s: Saved, changes: Option<u64>) -> Form {
     Form {
         texts: [s.name.clone(), s.host.clone(), "${s.port}", s.user.clone(), s.database.clone(), s.password.clone(), s.env_file.clone(), s.env_name.clone(), s.sslmode.clone()],
-        read_only: s.read_only, redis: s.is_redis(), changes,
+        read_only: s.read_only, redis: s.is_redis(), color: s.color.clone(), changes,
     }
 }
 
@@ -240,7 +246,7 @@ priv fn finish_form(f: Form, list: Vec<Saved>) -> Result<Saved, str> {
         database: if t[DATABASE].is_empty() { if f.redis { "0" } else { t[USER].clone() } } else { t[DATABASE].clone() },
         password: t[PASSWORD].clone(), env_file: t[ENV_FILE].clone(),
         env_name: if t[ENV_NAME].is_empty() { "DB_PASSWORD" } else { t[ENV_NAME].clone() },
-        sslmode: t[SSL].clone(), read_only: f.read_only,
+        sslmode: t[SSL].clone(), read_only: f.read_only, color: f.color.clone(),
     })
 }
 
@@ -274,8 +280,8 @@ priv fn type_into(mut p: Picker, text: str) {
 
 priv fn form_key(mut p: Picker, code: u32, mods: u8) -> tui.Action {
     let .Some(f) = p.form.clone() else { return .None }
-    // Two switches come after the texts.
-    let count = f.texts.len() + 2
+    // Three switches come after the texts.
+    let count = f.texts.len() + 3
     p.note = ""
     if code == terminal.KEY_ESCAPE {
         p.form = .None
@@ -292,6 +298,8 @@ priv fn form_key(mut p: Picker, code: u32, mods: u8) -> tui.Action {
         f.at = (f.at + 1) % count
     } else if f.at == READ_ONLY {
         if code == ' ' { f.read_only = !f.read_only }
+    } else if f.at == COLOR {
+        if code == ' ' { f.color = next_tint(f.color) }
     } else if f.at == ENGINE {
         if code == ' ' {
             f.redis = !f.redis
@@ -465,6 +473,8 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
         show_copies(mut p, here)
     } else if hit(ev, 'c') {
         choose_to_compare(mut p, here)
+    } else if hit(ev, 'o') {
+        change_color(mut p, here)
     } else if hit(ev, 'x') {
         ask_halt(mut p, here, .Stop)
     } else if hit(ev, 't') {
@@ -496,16 +506,34 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
     .Redraw
 }
 
+/// Gives a connection the next colour.
+priv fn change_color(mut p: Picker, row: u64) {
+    let .Some(s) = p.target(row) else { return }
+    let color = next_tint(s.color)
+    if row < p.list.len() {
+        p.list[row].color = color.clone()
+        p.changed = true
+    } else {
+        p.colors.retain { c => c.name != s.name }
+        if !color.is_empty() { p.colors.push(Colored { name: s.name.clone(), color: color.clone() }) }
+        p.recolored = true
+    }
+    tell(mut p, if color.is_empty() { "${s.name} has no colour" } else { "${s.name} is $color. Press o again for the next one" }, false)
+}
+
 priv fn draw_form(f: Form, mut v: tui.View<PickMsg>) {
     let th = v.theme()
     v.text(if f.changes is .None { "New connection" } else { "Change connection" }, height: .fixed(1), foreground: th.title.foreground, bold: true)
-    for i in 0..LABELS.len() + 2 {
+    for i in 0..LABELS.len() + 3 {
         let on = i == f.at
         v.indexed(i) { v =>
             v.row_keyed("f", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
-                v.text(if i == READ_ONLY { "Read-only" } else if i == ENGINE { "Type" } else { LABELS[i] }, width: .fixed(16), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.quiet.foreground })
+                v.text(if i == READ_ONLY { "Read-only" } else if i == ENGINE { "Type" } else if i == COLOR { "Colour" } else { LABELS[i] }, width: .fixed(16), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.quiet.foreground })
                 if i == READ_ONLY {
                     v.text(if f.read_only { if f.redis { "[x] blood-pg refuses changes" } else { "[x] the server refuses changes" } } else { "[ ] changes are allowed" }, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                } else if i == COLOR {
+                    if tint(f.color) is .Some(t) { v.text("███", width: .fixed(3), height: .fixed(1), foreground: t.back) }
+                    v.text(if f.color.is_empty() { "none (space: change)" } else { "${f.color} (space: change)" }, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
                 } else if i == ENGINE {
                     v.text(if f.redis { "Redis (space: PostgreSQL)" } else { "PostgreSQL (space: Redis)" }, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
                 } else {
@@ -543,6 +571,8 @@ priv fn draw_saved(p: Picker, mut v: tui.View<PickMsg>) {
         let found = p.found_at(i)
         v.indexed(i) { v =>
             v.row_keyed("s", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                // Always one wide, so that the names stay in line.
+                v.text(if tint(s.color) is .Some(_) { "█" } else { " " }, width: .fixed(1), height: .fixed(1), foreground: match tint(s.color) { .Some(t) => t.back, .None => th.text.foreground })
                 v.text_untrusted(s.name, width: .fixed(label), height: .fixed(1), foreground: th.accent.foreground, bold: on)
                 let useless = match found { .Some(at) => !p.found[at].problem.is_empty(), .None => false }
                 v.text_untrusted(if useless { p.found[found ?? 0].problem.clone() } else { place_text(s) }, width: .Fill, height: .fixed(1), foreground: if useless { th.faint.foreground } else { th.text.foreground }, cut: if useless { .Right } else { .Middle })
@@ -602,7 +632,7 @@ pub fn draw_picker(mut p: Picker, mut v: tui.View<PickMsg>) {
         ] } else { [
             tui.kit.KeyHint { key: "enter", label: "open" }, tui.kit.KeyHint { key: "b", label: "snapshots and backups" }, tui.kit.KeyHint { key: "c", label: "compare" },
             tui.kit.KeyHint { key: "x", label: "stop" }, tui.kit.KeyHint { key: "t", label: "restart" }, tui.kit.KeyHint { key: "a", label: "add" }, tui.kit.KeyHint { key: "s", label: "save" },
-            tui.kit.KeyHint { key: "e", label: "edit" }, tui.kit.KeyHint { key: "w", label: "read-only" },
+            tui.kit.KeyHint { key: "e", label: "edit" }, tui.kit.KeyHint { key: "w", label: "read-only" }, tui.kit.KeyHint { key: "o", label: "colour" },
             tui.kit.KeyHint { key: "d", label: "remove" }, tui.kit.KeyHint { key: "r", label: "search again" }, tui.kit.KeyHint { key: "q", label: if p.back.is_empty() { "quit" } else { "back" } },
         ] }
         tui.kit.key_hints(mut v, "hints", fitting(move keys, cols))

@@ -21,6 +21,8 @@ pub struct Saved {
     pub read_only: bool = false
     /// `postgres` or `redis`. Files from before Redis was supported do not have it.
     pub engine: str = "postgres"
+    /// The colour of the top line while it is open, one of the names in `safety/tints.blood`.
+    pub color: str = ""
 }
 
 pub fn Saved.is_redis(s: Saved) -> bool { s.engine == "redis" }

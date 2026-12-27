@@ -1,0 +1,86 @@
+/// Notices an `UPDATE` or `DELETE` without `WHERE` before it runs, because it changes every row of its table.
+///
+/// `launch` in `screen/app.blood` asks [[sweeps]] about everything that comes from the editor. If there is
+/// something to report, the user has to press `y` first.
+///
+/// This looks at words, and not at what they do. `WHERE true` passes, and so does what a function does
+/// when it is called. It is a net for forgotten conditions, and no lock.
+namespace blood_pg
+
+/// A statement that changes all rows of `table`.
+@derive(Eq, Show)
+pub struct Sweep { pub deletes: bool, pub table: str }
+
+/// Finds them in one or more statements.
+pub fn sweeps(sql: str) -> Vec<Sweep> {
+    let out: Vec<Sweep> = []
+    for (from, to) in statements(sql) {
+        let (t, _) = read_tokens(sql[from..to].clone())
+        // Only these can change rows this way. `EXPLAIN` alone runs nothing, but with `ANALYZE` it does. In others,
+        // such as `CREATE TRIGGER … BEFORE UPDATE ON t`, the same words mean something else.
+        let explains = is_word(t, 0, "explain")
+        if !(is_word(t, 0, "update") || is_word(t, 0, "delete") || is_word(t, 0, "with") || explains) { continue }
+        if explains {
+            let runs = false
+            for i in 0..t.len() { if is_word(t, i, "analyze") || is_word(t, i, "analyse") { runs = true } }
+            if !runs { continue }
+        }
+        // `WITH` can hold several of them, each in its own brackets. The scopes keep them apart.
+        let (scope, _) = read_scopes(t)
+        for i in 0..t.len() {
+            if !begins_change(t, i) { continue }
+            let deletes = is_word(t, i, "delete")
+            if deletes && !is_word(t, i + 1, "from") { continue }
+            let limited = false
+            let sets = false
+            for j in i + 1..t.len() {
+                if scope[j] != scope[i] { continue }
+                if is_word(t, j, "where") { limited = true }
+                if is_word(t, j, "set") { sets = true }
+            }
+            // `UPDATE` without `SET` is not a change of rows.
+            if !limited && (deletes || sets) { out.push(Sweep { deletes, table: table_after(t, if deletes { i + 2 } else { i + 1 }) }) }
+        }
+    }
+    out
+}
+
+/// Whether an `UPDATE` or `DELETE` starts at `i`, rather than something like `FOR UPDATE` or `DO UPDATE`.
+priv fn begins_change(t: Vec<Token>, i: u64) -> bool {
+    if !is_word(t, i, "update") && !is_word(t, i, "delete") { return false }
+    i == 0 || is_mark(t, i - 1, "(") || is_mark(t, i - 1, ")") || is_word(t, i - 1, "explain") || is_word(t, i - 1, "analyze") || is_word(t, i - 1, "analyse") || is_word(t, i - 1, "verbose")
+}
+
+/// The name of the table at `at`, with its schema.
+priv fn table_after(t: Vec<Token>, at: u64) -> str {
+    let i = if is_word(t, at, "only") { at + 1 } else { at }
+    if i >= t.len() { return "" }
+    let out = t[i].text.clone()
+    while is_mark(t, i + 1, ".") && i + 2 < t.len() {
+        out.push(".${t[i + 2].text}")
+        i += 2
+    }
+    out
+}
+
+/// Whether `sql` opens a transaction itself before the first change of all rows, and has not ended it by then.
+pub fn opens_transaction(sql: str) -> bool {
+    let open = false
+    for (from, to) in statements(sql) {
+        let one = sql[from..to].clone()
+        if !sweeps(one).is_empty() { return open }
+        let (t, _) = read_tokens(one)
+        if is_word(t, 0, "begin") || is_word(t, 0, "start") { open = true }
+        if is_word(t, 0, "commit") || is_word(t, 0, "end") || is_word(t, 0, "rollback") { open = false }
+    }
+    open
+}
+
+/// The question to ask, or nothing when all is well. `open` says whether a transaction is open.
+pub fn sweep_question(found: Vec<Sweep>, open: bool) -> Option<str> {
+    if found.is_empty() { return .None }
+    let first = found[0].clone()
+    let more = found.len() - 1
+    let rest = if more == 0 { "" } else { ", and $more more like it" }
+    .Some("No WHERE: this ${if first.deletes { "deletes" } else { "changes" }} ALL rows of ${first.table}$rest. ${if open { "Only ROLLBACK undoes it." } else { "There is no undo." }} Run it?")
+}
