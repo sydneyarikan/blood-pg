@@ -738,6 +738,14 @@ priv fn switch_database(mut a: App) -> tui.Action {
     .Redraw
 }
 
+/// Puts SQL into the editor, in a tab of its own if there is something in it already.
+pub fn bring(mut a: App, sql: str) {
+    if !a.editor.text().trim().is_empty() { new_tab(mut a) }
+    put_text(mut a, sql)
+    a.pane = .Editor
+    a.completion = .None
+}
+
 /// Makes a screen that was left ready for a new connection.
 pub fn come_back(mut a: App) {
     a.leave = false

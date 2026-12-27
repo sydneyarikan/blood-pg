@@ -9,6 +9,12 @@ pub enum PickMsg {
     /// It runs now and accepts connections.
     Started(Found)
     NotStarted(str)
+    PickPage(u64)
+    /// How far the current work is, and how it ended.
+    Progress(str)
+    Finished { note: str, failed: bool }
+    Copies { list: Vec<Copy>, problem: str }
+    Compared { first: Vec<Item>, second: Vec<Item> }
 }
 
 priv const LABELS: [str; 9] = ["Name", "Host", "Port", "User", "Database", "Password", "or .env file", "  variable in it", "SSL mode"]
@@ -57,6 +63,8 @@ pub struct Picker {
     pub back: str = ""
     /// Leave the program, not only the list.
     pub quit: bool = false
+    /// Copies of a database, and comparing two.
+    pub pages: Pages = Pages {}
 }
 
 /// The found databases that no saved connection leads to.
@@ -222,7 +230,7 @@ priv fn form_key(mut p: Picker, code: u32, mods: u8) -> tui.Action {
 pub fn picker_update(mut p: Picker, move msg: PickMsg) -> tui.Action {
     match move msg {
         .Pick(row) => {
-            if p.deleting || p.start is .Some(_) { return .None }
+            if p.deleting || p.start is .Some(_) || p.pages.working || p.pages.from is .Some(_) { return .None }
             if p.table.selected == row { return open_row(mut p, row) }
             let count = p.count()
             p.table.select(row, count, p.rows)
@@ -250,6 +258,25 @@ pub fn picker_update(mut p: Picker, move msg: PickMsg) -> tui.Action {
             p.start = .None
             tell(mut p, why, true)
         },
+        .PickPage(row) => {
+            if p.pages.working || p.pages.sure is .Some(_) { return .None }
+            let count = if p.pages.at is .Compare { p.pages.found.len() } else { p.pages.copies.len() }
+            p.pages.table.select(row, count, p.pages.rows)
+        },
+        .Progress(text) => if p.pages.working && !p.pages.halt { tell(mut p, text, false) },
+        .Finished { note, failed } => {
+            p.pages.working = false
+            tell(mut p, note, failed)
+        },
+        .Copies { list, problem } => {
+            p.pages.copies = list.clone()
+            if !problem.is_empty() { tell(mut p, problem, true) }
+        },
+        .Compared { first, second } => {
+            p.pages.first_items = first.clone()
+            p.pages.second_items = second.clone()
+            show_differences(mut p)
+        },
         .Field(at) => if p.form.clone() is .Some(f) {
             f.at = at
             p.form = .Some(f)
@@ -263,16 +290,19 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
         let from = span.off.to_u64()
         let text = std.text.from_utf8_slice(raw[from..from + span.len.to_u64()]) ?? ""
         // Fields are one line, and a copied value often ends with a line break.
-        type_into(mut p, terminal.sanitize(text.replace("\n", "").replace("\r", "")))
+        let line = terminal.sanitize(text.replace("\n", "").replace("\r", ""))
+        if p.pages.ask is .Some(_) { p.pages.text.push(line) } else { type_into(mut p, line) }
         return .Redraw
     }
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
+    if p.pages.working { return working_key(mut p, ev) }
     if hit(ev, 'q', terminal.MOD_CTRL) || hit(ev, 'c', terminal.MOD_CTRL) {
         p.quit = true
         return .Quit
     }
     if p.starting { return .None }
+    if !(p.pages.at is .Connections) { return page_key(mut p, ev) }
     if p.start is .Some(row) {
         p.note = ""
         if hit(ev, 'y') && p.found_at(row) is .Some(i) {
@@ -301,6 +331,18 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
         }
         return .Redraw
     }
+    if p.pages.from is .Some(_) {
+        if hit(ev, terminal.KEY_ESCAPE) || hit(ev, 'q') {
+            p.pages.from = .None
+            p.note = ""
+            return .Redraw
+        }
+        if any && (hit(ev, terminal.KEY_ENTER) || hit(ev, 'c')) {
+            choose_to_compare(mut p, here)
+            return .Redraw
+        }
+        return if p.table.handle_key(ev, total, p.rows) { .Redraw } else { .None }
+    }
     if hit(ev, 'q') || hit(ev, terminal.KEY_ESCAPE) { return .Quit }
     if hit(ev, 'r') {
         p.note = ""
@@ -314,6 +356,10 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
         return .None
     } else if hit(ev, terminal.KEY_ENTER) {
         return open_row(mut p, here)
+    } else if hit(ev, 'b') {
+        show_copies(mut p, here)
+    } else if hit(ev, 'c') {
+        choose_to_compare(mut p, here)
     } else if !saved && (hit(ev, 's') || hit(ev, 'e')) {
         // Saving keeps the password in the connections file, so the form shows it first.
         p.note = ""
@@ -406,22 +452,31 @@ pub fn draw_picker(mut p: Picker, mut v: tui.View<PickMsg>) {
     p.rows = if height > 6 { height - 6 } else { 1 }
     let total = p.count()
     p.table.clamp(total, p.rows)
+    p.pages.rows = p.rows
     v.col(width: .Fill, height: .Fill) { mut v =>
         v.row(width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { v =>
             v.text("blood-pg", foreground: th.accent.foreground, bold: true)
         }
         v.col(width: .Fill, height: .Fill, border: .Rounded, border_color: th.border_focus, padding: .x(1), clip: true) { mut v =>
-            match p.form { .Some(f) => draw_form(f, mut v), .None => draw_saved(p, mut v) }
+            match p.pages.at {
+                .Copies => draw_copies(mut p, mut v),
+                .Compare => draw_compare(mut p, mut v),
+                .Connections => match p.form { .Some(f) => draw_form(f, mut v), .None => draw_saved(p, mut v) },
+            }
         }
         v.row(width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { v =>
-            v.text_untrusted(p.note, width: .Fill, height: .fixed(1), foreground: if p.failed { th.danger.foreground } else { th.ok.foreground })
+            if p.pages.ask is .Some(what) {
+                v.text(match what { .Note => "What is this snapshot for? (optional) ", .BackupPath => "Back up to: ", .RestorePath => "Restore from: " }, height: .fixed(1), foreground: th.accent.foreground, bold: true)
+                v.text_untrusted("${p.pages.text}▏", width: .Fill, height: .fixed(1), cut: .Left, foreground: th.text.foreground)
+            } else { v.text_untrusted(p.note, width: .Fill, height: .fixed(1), foreground: if p.failed { th.danger.foreground } else { th.ok.foreground }) }
         }
-        let keys: Vec<tui.kit.KeyHint> = if p.form is .Some(_) { [
+        let special = page_hints(p)
+        let keys: Vec<tui.kit.KeyHint> = if !special.is_empty() { special } else if p.form is .Some(_) { [
             tui.kit.KeyHint { key: "tab", label: "next field" }, tui.kit.KeyHint { key: "space", label: "switch read-only" },
             tui.kit.KeyHint { key: "enter", label: "save" }, tui.kit.KeyHint { key: "esc", label: "back" },
         ] } else { [
-            tui.kit.KeyHint { key: "enter", label: "open" }, tui.kit.KeyHint { key: "a", label: "add" }, tui.kit.KeyHint { key: "s", label: "save" },
-            tui.kit.KeyHint { key: "e", label: "edit" }, tui.kit.KeyHint { key: "w", label: "read-only on/off" },
+            tui.kit.KeyHint { key: "enter", label: "open" }, tui.kit.KeyHint { key: "b", label: "snapshots and backups" }, tui.kit.KeyHint { key: "c", label: "compare" }, tui.kit.KeyHint { key: "a", label: "add" }, tui.kit.KeyHint { key: "s", label: "save" },
+            tui.kit.KeyHint { key: "e", label: "edit" }, tui.kit.KeyHint { key: "w", label: "read-only" },
             tui.kit.KeyHint { key: "d", label: "remove" }, tui.kit.KeyHint { key: "r", label: "search again" }, tui.kit.KeyHint { key: "q", label: if p.back.is_empty() { "quit" } else { "back" } },
         ] }
         tui.kit.key_hints(mut v, "hints", fitting(move keys, cols))

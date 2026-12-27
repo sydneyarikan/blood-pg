@@ -25,6 +25,27 @@ User, password and database are read from the container or from the compose file
 
 It needs the `docker` command, and permission to use it. Hidden folders and those like `node_modules` are not searched.
 
+## Snapshots and backups
+
+Press `b` on a database in the list.
+
+- `n` takes a **snapshot**: a copy on the same server, for example before a migration. Nobody is disconnected for it. If the database is in use, copying takes longer.
+- `b` makes a **backup** file with the container's own `pg_dump`, in `~/blood-pg-backups` unless you type another place. Only you can read it.
+- `Enter` restores the selected copy, and `f` any other `.dump` or plain `.sql` file. Both ask first.
+- `c` shows what has changed since a snapshot, `o` opens it, and `d` deletes a snapshot or a backup.
+
+A restore replaces **everything** in the database. The new contents are complete before the old ones go, so if it fails or you stop it with `Esc`, nothing has changed. Programs that use the database are disconnected for a moment at the end. Owner, settings and rights of the database stay as they are.
+
+Snapshots take up as much room on the server as the database itself. Backups need a database in a container, and roles are not part of them. Subscriptions and other things outside the database are not copied either.
+
+## Comparing two databases
+
+Press `c` on one database, then `Enter` on another. The list shows schemas, tables, columns, constraints, indexes, views, functions, triggers, types, sequences and extensions that differ. Rows, rights, owners, comments, row security policies and aggregates are not compared.
+
+`Enter` opens the second database with SQL that makes it like the first; nothing runs until you press `F6`. Whatever could lose data, such as dropping a column or changing its type, is only a comment. `x` swaps the two.
+
+If something depends on what changes, for example a view on a column whose type differs, PostgreSQL refuses and that transaction changes nothing.
+
 ## Saved connections
 
 In the list, `a` adds a connection, `e` edits, `w` switches read-only and `d` removes. They are kept in `~/.config/blood-pg/connections.json`, readable only by you. A password is stored there as plain text, unless you name an `.env` file to read it from.
@@ -60,6 +81,7 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 | Folder | What is in it |
 |---|---|
 | `connect/` | the list of connections, and finding containers and compose files |
+| `copies/` | snapshots, backups, restoring, and comparing two databases |
 | `server/` | talking to PostgreSQL in the background, understanding SQL text, and reading what a database contains |
 | `screen/` | the state of the main screen, its keys, panels, completion and drawing. It never touches the network, so tests need no server |
 | `results/` | what can be done with a result: sorting, copying, changing, CSV, JSON, plans, charts and the map |

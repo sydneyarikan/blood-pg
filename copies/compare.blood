@@ -1,0 +1,346 @@
+/// Compares what two databases contain, apart from their rows, and writes the SQL that makes one
+/// like the other. Works on lists read with [[SCHEMA_SQL]], so tests need no server.
+///
+/// The way through this file: [[SCHEMA_SQL]] asks PostgreSQL for everything it has,
+/// [[read_items]] turns the answer into a list of [[Item]], and then [[differences]] and
+/// [[change_script]] compare two such lists. None of the functions has a `needs { ... }`, which
+/// means that they only compute: the compiler would not let them open a file or a connection.
+namespace blood_pg
+
+/// One thing a database contains.
+// `Eq` compares two items field by field, so `a != b` below finds any difference at all.
+// Fields with `= ...` have a default, and may be left out when an item is made.
+@derive(Eq)
+pub struct Item {
+    pub kind: str
+    /// How it is written in SQL. For a column, constraint, index or trigger this is its own name.
+    pub name: str
+    /// The table it belongs to, if any.
+    pub table: str = ""
+    pub def: str = ""
+    /// Columns only: `NOT NULL`, the default, and how it is generated.
+    pub required: bool = false
+    pub default: str = ""
+    pub special: str = ""
+}
+
+@derive(Copy, Eq, Show)
+// As seen from the second database: the first one's things can be missing there, it can have
+// extra ones of its own, or both have something by the same name that is not the same.
+pub enum Differs { Missing, Extra, Changed }
+
+pub struct Difference {
+    pub what: Differs
+    pub kind: str
+    pub name: str
+    /// What the first and the second database have.
+    pub first: str
+    pub second: str
+}
+
+/// Everything that is compared, in the order in which it can be created: functions before the
+/// tables that may call them, except those that take or return the rows of a table. What extensions bring
+/// along is left out, and so is what PostgreSQL makes for partitions and identity columns.
+// Each `SELECT` below collects one kind of thing, in the same seven columns. `step` is the order
+// in which kinds can be created, for example tables before the indexes on them. The empty
+// `search_path` makes PostgreSQL write every name with its schema in front.
+pub const SCHEMA_SQL: str = r#"SET search_path TO '';
+WITH spaces AS (SELECT oid, nspname FROM pg_catalog.pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'),
+owned AS (SELECT classid, objid FROM pg_catalog.pg_depend WHERE deptype = 'e'),
+rels AS (SELECT c.*, pg_catalog.format('%I.%I', n.nspname, c.relname) AS full_name FROM pg_catalog.pg_class c JOIN spaces n ON n.oid = c.relnamespace
+  WHERE NOT EXISTS (SELECT FROM owned o WHERE o.objid = c.oid AND o.classid = 'pg_catalog.pg_class'::pg_catalog.regclass)),
+tabs AS (SELECT * FROM rels WHERE relkind IN ('r', 'p'))
+SELECT kind, name, tab, def, required::text, dflt, special FROM (
+SELECT 1 AS step, oid::int8 AS place, 0 AS sub, 'schema' AS kind, pg_catalog.quote_ident(nspname) AS name, '' AS tab, '' AS def, false AS required, '' AS dflt, '' AS special FROM spaces
+UNION ALL
+SELECT 2, e.oid::int8, 0, 'extension', pg_catalog.quote_ident(e.extname), '', pg_catalog.quote_ident(n.nspname), false, '', '' FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+UNION ALL
+SELECT 3, t.oid::int8, 0, 'enum', pg_catalog.format('%I.%I', n.nspname, t.typname), '', (SELECT string_agg(pg_catalog.quote_literal(l.enumlabel), ', ' ORDER BY l.enumsortorder) FROM pg_catalog.pg_enum l WHERE l.enumtypid = t.oid), false, '', ''
+FROM pg_catalog.pg_type t JOIN spaces n ON n.oid = t.typnamespace WHERE t.typtype = 'e' AND NOT EXISTS (SELECT FROM owned o WHERE o.objid = t.oid AND o.classid = 'pg_catalog.pg_type'::pg_catalog.regclass)
+UNION ALL
+SELECT 3, t.oid::int8, 0, 'domain', pg_catalog.format('%I.%I', n.nspname, t.typname), '', pg_catalog.format_type(t.typbasetype, t.typtypmod) || coalesce(' DEFAULT ' || t.typdefault, '') || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END
+  || coalesce((SELECT string_agg(pg_catalog.format(' CONSTRAINT %I %s', k.conname, pg_catalog.pg_get_constraintdef(k.oid)), '' ORDER BY k.conname) FROM pg_catalog.pg_constraint k WHERE k.contypid = t.oid AND k.contype = 'c'), ''), false, '', ''
+FROM pg_catalog.pg_type t JOIN spaces n ON n.oid = t.typnamespace WHERE t.typtype = 'd' AND NOT EXISTS (SELECT FROM owned o WHERE o.objid = t.oid AND o.classid = 'pg_catalog.pg_type'::pg_catalog.regclass)
+UNION ALL
+SELECT 3, r.reltype::int8, 0, 'composite type', r.full_name, '', (SELECT string_agg(pg_catalog.format('%I %s', a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod)), ', ' ORDER BY a.attnum) FROM pg_catalog.pg_attribute a WHERE a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped), false, '', ''
+FROM rels r WHERE r.relkind = 'c'
+UNION ALL
+SELECT 4, r.oid::int8, 0, 'sequence', r.full_name, coalesce((SELECT pg_catalog.format('%s.%I', t.full_name, a.attname) FROM pg_catalog.pg_depend d JOIN rels t ON t.oid = d.refobjid JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = r.oid AND d.deptype = 'a' LIMIT 1), ''),
+  pg_catalog.format('AS %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s%s', pg_catalog.format_type(s.seqtypid, NULL), s.seqincrement, s.seqmin, s.seqmax, s.seqstart, s.seqcache, CASE WHEN s.seqcycle THEN ' CYCLE' ELSE '' END), false, '', ''
+FROM rels r JOIN pg_catalog.pg_sequence s ON s.seqrelid = r.oid WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = r.oid AND d.deptype = 'i')
+UNION ALL
+SELECT CASE WHEN of_table.yes THEN 8 ELSE 5 END, p.oid::int8 - CASE WHEN of_table.yes THEN 10000000000 ELSE 0 END, 0, CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END, pg_catalog.format('%I.%I(%s)', n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid)), '', pg_catalog.pg_get_functiondef(p.oid), false, '', ''
+FROM pg_catalog.pg_proc p JOIN spaces n ON n.oid = p.pronamespace
+  CROSS JOIN LATERAL (SELECT EXISTS (SELECT FROM pg_catalog.pg_type y JOIN pg_catalog.pg_type e ON e.oid = CASE WHEN y.typelem <> 0 THEN y.typelem ELSE y.oid END JOIN pg_catalog.pg_class c ON c.oid = e.typrelid AND c.relkind <> 'c' WHERE y.oid = p.prorettype OR y.oid = ANY (p.proargtypes::pg_catalog.oid[])) AS yes) of_table
+WHERE p.prokind <> 'a' AND NOT EXISTS (SELECT FROM owned o WHERE o.objid = p.oid AND o.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass)
+UNION ALL
+SELECT 6, t.oid::int8, 0, 'table', t.full_name, '', CASE WHEN t.relispartition THEN (SELECT 'PARTITION OF ' || pt.full_name FROM pg_catalog.pg_inherits i JOIN rels pt ON pt.oid = i.inhparent WHERE i.inhrelid = t.oid) || ' ' || pg_catalog.pg_get_expr(t.relpartbound, t.oid) ELSE '' END
+  || CASE WHEN t.relkind = 'p' THEN ' PARTITION BY ' || pg_catalog.pg_get_partkeydef(t.oid) ELSE '' END, false, '', CASE t.relpersistence WHEN 'u' THEN 'UNLOGGED' ELSE '' END FROM tabs t
+UNION ALL
+SELECT 7, t.oid::int8, a.attnum, 'column', pg_catalog.quote_ident(a.attname), t.full_name, pg_catalog.format_type(a.atttypid, a.atttypmod) || CASE WHEN a.attcollation <> y.typcollation AND a.attcollation <> 0 THEN (SELECT pg_catalog.format(' COLLATE %I.%I', cn.nspname, l.collname) FROM pg_catalog.pg_collation l JOIN pg_catalog.pg_namespace cn ON cn.oid = l.collnamespace WHERE l.oid = a.attcollation) ELSE '' END,
+  a.attnotnull, CASE WHEN pg_catalog.to_jsonb(a) ->> 'attgenerated' IN ('s', 'v') THEN '' ELSE coalesce(pg_catalog.pg_get_expr(d.adbin, d.adrelid), '') END,
+  CASE WHEN a.attidentity = 'a' THEN 'GENERATED ALWAYS AS IDENTITY' WHEN a.attidentity = 'd' THEN 'GENERATED BY DEFAULT AS IDENTITY'
+    WHEN pg_catalog.to_jsonb(a) ->> 'attgenerated' = 's' THEN pg_catalog.format('GENERATED ALWAYS AS (%s) STORED', pg_catalog.pg_get_expr(d.adbin, d.adrelid))
+    WHEN pg_catalog.to_jsonb(a) ->> 'attgenerated' = 'v' THEN pg_catalog.format('GENERATED ALWAYS AS (%s) VIRTUAL', pg_catalog.pg_get_expr(d.adbin, d.adrelid)) ELSE '' END
+FROM tabs t JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped JOIN pg_catalog.pg_type y ON y.oid = a.atttypid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE NOT t.relispartition
+UNION ALL
+SELECT CASE k.contype WHEN 'f' THEN 10 ELSE 8 END, t.oid::int8, 0, CASE k.contype WHEN 'f' THEN 'foreign key' WHEN 'p' THEN 'primary key' ELSE 'constraint' END, pg_catalog.quote_ident(k.conname), t.full_name, pg_catalog.pg_get_constraintdef(k.oid), false, '', ''
+FROM tabs t JOIN pg_catalog.pg_constraint k ON k.conrelid = t.oid WHERE k.contype IN ('p', 'u', 'f', 'c', 'x') AND k.conislocal AND k.coninhcount = 0
+UNION ALL
+SELECT CASE r.relkind WHEN 'm' THEN 12 ELSE 9 END, x.indexrelid::int8, 0, 'index', i.full_name, r.full_name, pg_catalog.replace(pg_catalog.pg_get_indexdef(x.indexrelid), ' ON ONLY ', ' ON '), false, '', ''
+FROM pg_catalog.pg_index x JOIN rels i ON i.oid = x.indexrelid JOIN rels r ON r.oid = x.indrelid WHERE NOT i.relispartition AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conindid = x.indexrelid AND k.contype IN ('p', 'u', 'x'))
+UNION ALL
+SELECT 11, r.oid::int8, 0, CASE r.relkind WHEN 'v' THEN 'view' ELSE 'materialized view' END, r.full_name, '', pg_catalog.rtrim(pg_catalog.pg_get_viewdef(r.oid), ';'), false, '', '' FROM rels r WHERE r.relkind IN ('v', 'm')
+UNION ALL
+SELECT 13, g.oid::int8, 0, 'trigger', pg_catalog.quote_ident(g.tgname), r.full_name, pg_catalog.pg_get_triggerdef(g.oid), false, '', '' FROM pg_catalog.pg_trigger g JOIN rels r ON r.oid = g.tgrelid WHERE NOT g.tgisinternal AND NOT r.relispartition
+) all_items ORDER BY step, place, sub, name"#
+
+/// Builds the list from the rows of [[SCHEMA_SQL]].
+pub fn read_items(rows: Vec<Vec<Option<str>>>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for r in rows {
+        if r.len() != 7 { continue }
+        out.push(Item {
+            kind: r[0].clone() ?? "", name: r[1].clone() ?? "", table: r[2].clone() ?? "", def: r[3].clone() ?? "",
+            required: r[4] == .Some("true"), default: r[5].clone() ?? "", special: r[6].clone() ?? "",
+        })
+    }
+    out
+}
+
+/// What makes two items the same thing. A sequence may move to another table and stay itself.
+// `fn Item.key(i: Item)` is a method: it can be called as `item.key()`.
+priv fn Item.key(i: Item) -> str { if i.kind == "sequence" { "${i.kind}\n${i.name}\n" } else { "${i.kind}\n${i.name}\n${i.table}" } }
+
+priv fn places(items: Vec<Item>) -> Map<str, u64> {
+    // A `Map` finds a value by its key at once, without going through the whole list.
+    // `0..items.len()` counts from 0 up to, but not including, the length.
+    let out: Map<str, u64> = Map.new()
+    for n in 0..items.len() { out.insert(items[n].key(), n) }
+    out
+}
+
+/// The whole of an item, for reading.
+priv fn Item.told(i: Item) -> str {
+    if i.kind == "column" {
+        let out = i.def.clone()
+        if !i.special.is_empty() { out.push(" ${i.special}") }
+        if !i.default.is_empty() { out.push(" DEFAULT ${i.default}") }
+        if i.required { out.push(" NOT NULL") }
+        return out
+    }
+    if i.kind == "sequence" && !i.table.is_empty() { return "${i.def} OWNED BY ${i.table}" }
+    if i.kind == "table" { return "${i.special} ${i.def}".trim() }
+    i.def.clone()
+}
+
+/// Whether it belongs to a table that is itself in `tables`, and needs no line of its own.
+priv fn within(i: Item, tables: Set<str>) -> bool {
+    if i.table.is_empty() { return false }
+    if i.kind != "sequence" { return tables.contains(i.table) }
+    let .Some(dot) = (try i.table.rfind(".")).ok() else { return false }
+    tables.contains(i.table[..dot].clone())
+}
+
+/// The tables and views of `a` that `b` does not have.
+priv fn only_in(a: Vec<Item>, b: Map<str, u64>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in a { if (i.kind == "table" || i.kind == "materialized view" || i.kind == "view") && !b.contains(i.key()) { let _ = out.insert(i.name.clone()) } }
+    out
+}
+
+/// How `second` differs from `first`. The parts of a table that only one side has are not
+/// listed one by one.
+pub fn differences(first: Vec<Item>, second: Vec<Item>) -> Vec<Difference> {
+    let in_first = places(first)
+    let in_second = places(second)
+    let new_tables = only_in(first, in_second)
+    let old_tables = only_in(second, in_first)
+    let out: Vec<Difference> = []
+    for i in first {
+        let name = if i.table.is_empty() || i.kind == "sequence" || i.kind == "index" { i.name.clone() } else { "${i.table}.${i.name}" }
+        // `lookup` returns an `Option`. `match` has to cover every case, here `.None` and
+        // `.Some`, and takes the value `n` out of the second.
+        match in_second.lookup(i.key()) {
+            .None => if !within(i, new_tables) { out.push(Difference { what: .Missing, kind: i.kind.clone(), name, first: i.told(), second: "" }) },
+            .Some(n) => if second[n] != i { out.push(Difference { what: .Changed, kind: i.kind.clone(), name, first: i.told(), second: second[n].told() }) },
+        }
+    }
+    for i in second {
+        if in_first.contains(i.key()) || within(i, old_tables) { continue }
+        let name = if i.table.is_empty() || i.kind == "sequence" || i.kind == "index" { i.name.clone() } else { "${i.table}.${i.name}" }
+        out.push(Difference { what: .Extra, kind: i.kind.clone(), name, first: "", second: i.told() })
+    }
+    out
+}
+
+/// A statement that could lose data, turned into a comment.
+priv fn held(sql: str) -> str {
+    let out = ""
+    for line in sql.lines() { out.push("${if out.is_empty() { "" } else { "\n" }}-- $line") }
+    out
+}
+
+priv fn column_line(c: Item) -> str {
+    let out = "${c.name} ${c.def}"
+    if !c.special.is_empty() { out.push(" ${c.special}") }
+    if !c.default.is_empty() { out.push(" DEFAULT ${c.default}") }
+    if c.required { out.push(" NOT NULL") }
+    out
+}
+
+priv fn create_table(t: Item, items: Vec<Item>) -> str {
+    let kind = if t.special.is_empty() { "TABLE" } else { "${t.special} TABLE" }
+    if t.def.starts_with("PARTITION OF") { return "CREATE $kind ${t.name} ${t.def};" }
+    let lines: Vec<str> = []
+    for c in items { if c.kind == "column" && c.table == t.name { lines.push("    ${column_line(c)}") } }
+    "CREATE $kind ${t.name} (\n${std.text.join(lines, ",\n")}\n)${t.def};"
+}
+
+/// Creates anything but a table or a column.
+priv fn create_item(i: Item) -> str {
+    // `match` is also an expression: the chosen line is what the function returns. There is no
+    // `return`, because the last expression of a function is its result.
+    match i.kind {
+        "schema" => "CREATE SCHEMA ${i.name};",
+        "extension" => "CREATE EXTENSION ${i.name} SCHEMA ${i.def};",
+        "enum" => "CREATE TYPE ${i.name} AS ENUM (${i.def});",
+        "domain" => "CREATE DOMAIN ${i.name} AS ${i.def};",
+        "composite type" => "CREATE TYPE ${i.name} AS (${i.def});",
+        "sequence" => "CREATE SEQUENCE ${i.name} ${i.def};",
+        "view" => "CREATE OR REPLACE VIEW ${i.name} AS\n${i.def};",
+        "materialized view" => "CREATE MATERIALIZED VIEW ${i.name} AS\n${i.def};",
+        "primary key" | "foreign key" | "constraint" => "ALTER TABLE ${i.table} ADD CONSTRAINT ${i.name} ${i.def};",
+        // Functions, indexes and triggers come as whole statements.
+        _ => "${i.def.trim()};",
+    }
+}
+
+priv fn drop_item(i: Item) -> str {
+    match i.kind {
+        "column" => "ALTER TABLE ${i.table} DROP COLUMN ${i.name};",
+        "primary key" | "foreign key" | "constraint" => "ALTER TABLE ${i.table} DROP CONSTRAINT ${i.name};",
+        "trigger" => "DROP TRIGGER ${i.name} ON ${i.table};",
+        "enum" | "composite type" => "DROP TYPE ${i.name};",
+        _ => "DROP ${i.kind.upper()} ${i.name};",
+    }
+}
+
+/// The labels in a list such as `'a', 'it''s'`, still quoted.
+priv fn labels(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < list.len() {
+        let end = if list.byte(at) == '\'' { quote_end(list, at, false) } else if list.byte(at) == 'E' && at + 1 < list.len() { quote_end(list, at + 1, true) } else { at + 1 }
+        if end > at + 1 { out.push(list[at..end].clone()) }
+        at = end
+    }
+    out
+}
+
+/// Whether taking it away loses something that the other database cannot give back.
+priv fn loses(kind: str) -> bool {
+    for k in ["table", "column", "sequence", "schema", "extension", "enum", "domain", "composite type"] { if kind == k { return true } }
+    false
+}
+
+priv fn change_column(was: Item, now: Item, mut out: Vec<str>) {
+    // `out` is `mut`, so what is pushed here ends up in the caller's list.
+    let start = "ALTER TABLE ${now.table} ALTER COLUMN ${now.name}"
+    if was.def != now.def { out.push(held("$start TYPE ${now.def}; -- was ${was.def}; this can change or refuse values")) }
+    let made = now.special.contains(" AS (") || was.special.contains(" AS (")
+    if was.special != now.special && made {
+        out.push(held("${now.table}.${now.name} is computed in only one of them, or differently: ${now.told()}"))
+        return
+    }
+    // An identity column must not have a default, and must not allow NULL.
+    if was.default != now.default && now.default.is_empty() { out.push("$start DROP DEFAULT;") }
+    if was.special != now.special && now.special.is_empty() { out.push("$start DROP IDENTITY;") }
+    if was.required != now.required { out.push("$start ${if now.required { "SET" } else { "DROP" }} NOT NULL;") }
+    if was.special != now.special && !now.special.is_empty() {
+        out.push(if was.special.is_empty() { "$start ADD ${now.special};" } else { "$start SET ${now.special.replace(" AS IDENTITY", "")};" })
+    }
+    if was.default != now.default && !now.default.is_empty() { out.push("$start SET DEFAULT ${now.default};") }
+}
+
+/// The SQL that makes `second` like `first`. Whatever could lose data is only a comment, so
+/// that running it all is safe. Empty when nothing differs.
+pub fn change_script(first: Vec<Item>, second: Vec<Item>, first_name: str, second_name: str) -> str {
+    let in_first = places(first)
+    let in_second = places(second)
+    let new_tables = only_in(first, in_second)
+    let old_tables = only_in(second, in_first)
+    // Materialized views that are made anew lose their indexes on the way.
+    let remade: Set<str> = Set.new()
+    for i in first {
+        if i.kind != "materialized view" { continue }
+        if in_second.lookup(i.key()) is .Some(n) { if second[n] != i { let _ = remade.insert(i.name.clone()) } }
+    }
+    // The script is collected in parts, and put together in the right order at the end:
+    // new enum values, what has to go first, what is made or changed, and what comes last.
+    let drops: Vec<str> = []
+    // Foreign keys first, then what they refer to; views from the newest, as others may use them.
+    for step in 0..2u64 {
+        for back in 1..second.len() + 1 {
+            let i = second[second.len() - back]
+            if (i.kind == "foreign key" || i.kind == "trigger" || i.kind.ends_with("view")) != (step == 0) || within(i, old_tables) { continue }
+            let gone = !in_first.contains(i.key())
+            let again = i.kind == "primary key" || i.kind == "foreign key" || i.kind == "constraint" || i.kind == "index" || i.kind == "trigger" || i.kind == "materialized view"
+            let differs = match in_first.lookup(i.key()) { .Some(n) => first[n] != i, .None => false }
+            if gone && loses(i.kind) { continue }
+            if gone || (differs && again) { if !(i.kind == "index" && remade.contains(i.table)) { drops.push(drop_item(i)) } }
+        }
+    }
+    let values: Vec<str> = []
+    let makes: Vec<str> = []
+    let owners: Vec<str> = []
+    for i in first {
+        let old = in_second.lookup(i.key())
+        if i.kind == "column" {
+            if new_tables.contains(i.table) { continue }
+            if old is .Some(n) { if second[n] != i { change_column(second[n], i, mut makes) } }
+            else { makes.push("ALTER TABLE ${i.table} ADD COLUMN ${column_line(i)};") }
+            continue
+        }
+        let .Some(n) = old else {
+            makes.push(if i.kind == "table" { create_table(i, first) } else { create_item(i) })
+            if i.kind == "sequence" && !i.table.is_empty() { owners.push("ALTER SEQUENCE ${i.name} OWNED BY ${i.table};") }
+            continue
+        }
+        let was = second[n]
+        if i.kind == "index" && remade.contains(i.table) {
+            makes.push(create_item(i))
+            continue
+        }
+        if was == i { continue }
+        if i.kind == "enum" {
+            let have = labels(was.def)
+            let want = labels(i.def)
+            let before = ""
+            for l in want {
+                if !have.contains(l) { values.push("ALTER TYPE ${i.name} ADD VALUE $l${if before.is_empty() { if have.is_empty() { "" } else { " BEFORE ${have[0]}" } } else { " AFTER $before" }};") }
+                before = l.clone()
+            }
+            for l in have { if !want.contains(l) { makes.push(held("${i.name} also has the value $l, which PostgreSQL cannot remove")) } }
+        } else if i.kind == "sequence" {
+            if was.def != i.def { makes.push("ALTER SEQUENCE ${i.name} ${i.def}${if i.def.ends_with("CYCLE") { "" } else { " NO CYCLE" }};") }
+            if was.table != i.table { owners.push("ALTER SEQUENCE ${i.name} OWNED BY ${if i.table.is_empty() { "NONE" } else { i.table.clone() }};") }
+        } else if i.kind == "table" || i.kind == "domain" || i.kind == "composite type" || i.kind == "extension" {
+            makes.push(held("${i.kind} ${i.name} has to be changed by hand.\nIt should be: ${i.told()}\nIt is now:    ${was.told()}"))
+        } else {
+            makes.push(create_item(i))
+        }
+    }
+    for back in 1..second.len() + 1 {
+        let i = second[second.len() - back]
+        if !loses(i.kind) || in_first.contains(i.key()) || within(i, old_tables) { continue }
+        owners.push(held("${drop_item(i)} -- only here; dropping it loses what is in it"))
+    }
+    if values.is_empty() && drops.is_empty() && makes.is_empty() && owners.is_empty() { return "" }
+    let out = "-- Makes $second_name like $first_name. Read it before you run it.\n-- Lines that could lose data start with --, so they do nothing until you remove that.\n"
+    if !values.is_empty() { out.push("\n-- New values can be used only once they are committed.\nBEGIN;\n${std.text.join(values, "\n")}\nCOMMIT;\n\n") }
+    out.push("BEGIN;\nSET LOCAL search_path TO '';\nSET LOCAL check_function_bodies TO off;\n\n")
+    for part in [drops, makes, owners] { for sql in part { out.push("$sql\n") } }
+    out.push("\nCOMMIT;\n")
+    out
+}

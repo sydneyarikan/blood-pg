@@ -54,6 +54,8 @@ pub enum Errand {
     Search
     /// Start this one and wait until it answers.
     Start(Found)
+    /// Copy, restore or compare databases.
+    Do(Work)
 }
 
 /// Finds `docker`, or `podman`, which answers the same commands.
@@ -340,7 +342,7 @@ priv fn other_databases(f: Found) -> Vec<Found>
     try {
         let conn = pg.connect(found_config(f))?
         defer conn.close()
-        for result in conn.simple_query("SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND datname <> 'postgres' ORDER BY 1")? {
+        for result in conn.simple_query("SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND datname <> 'postgres' AND $NOT_SNAPSHOT ORDER BY 1")? {
             for row in to_rows(result.rows) {
                 let name = row[0].clone() ?? ""
                 if name == f.database { continue }
@@ -391,11 +393,17 @@ priv fn start_found(d: Docker, f: Found, stop: std.sync.Atomic<bool>) -> Result<
 }
 
 /// Finds and starts databases in the background while the list is on screen.
-pub fn serve_errands(d: Docker, errands: std.sync.Channel<Errand>, stop: std.sync.Atomic<bool>, news: std.sync.Channel<PickMsg>, waker: terminal.Waker)
+pub fn serve_errands(docker: Option<Docker>, errands: std.sync.Channel<Errand>, stop: std.sync.Atomic<bool>, halt: std.sync.Atomic<bool>, news: std.sync.Channel<PickMsg>, waker: terminal.Waker)
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, terminal.TermWakeSys }
 {
     while (try errands.recv()).ok() is .Some(errand) {
+        if errand is .Do(work) {
+            do_work(docker, work, halt, news, waker)
+            continue
+        }
+        let .Some(d) = docker else { continue }
         match errand {
+            .Do(_) => {},
             .Start(f) => {
                 let _ = news.send(match start_found(d, f, stop) { .Ok(now) => PickMsg.Started(now.clone()), .Err(why) => PickMsg.NotStarted("Cannot start ${f.name}: $why") })
             },

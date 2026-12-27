@@ -66,7 +66,7 @@ priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std
 priv enum Ended { Status(u8), Unreachable(str), Switch }
 
 /// Works with one database until the user leaves it. `kept` holds the screens left earlier.
-priv fn show_screen(config: pg.Config, name: str, read_only: bool, mut kept: Vec<App>) -> Ended
+priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, mut kept: Vec<App>) -> Ended
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     // The tick keeps the time of a running query moving.
@@ -95,6 +95,7 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, mut kept: Vec
     }
     app.place = if name.is_empty() { address.clone() } else { "$name · $address" }
     app.read_only = read_only
+    if !script.is_empty() { bring(mut app, script) }
     if history_path() is .Some(path) {
         match load_history(path, address) {
             .Ok(list) => app.history = list.clone(),
@@ -174,17 +175,19 @@ priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
     p.start = .None
     p.starting = false
     p.searching = false
+    let halt = std.sync.Atomic.new<bool>(false)
     if docker is .Some(_) {
         p.searching = true
         let _ = errands.send(.Search)
     }
     scope {
-        let helper = fork { if docker is .Some(d) { serve_errands(d, errands, stop, news, waker) } }
+        let helper = fork { serve_errands(docker, errands, stop, halt, news, waker) }
         let status = tui.run(
             mut rt, mut p, run, wake, news,
             { mut p, mut v => draw_picker(mut p, mut v) },
             { mut p, move msg => picker_update(mut p, move msg) },
             { mut p, ev, raw =>
+                p.pages.stamp = now_stamp()
                 let action = picker_event(mut p, ev, raw)
                 if p.changed {
                     p.changed = false
@@ -193,8 +196,23 @@ priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
                         p.failed = true
                     }
                 }
+                if std.mem.replace(mut p.pages.copied, .None) is .Some(sql) {
+                    p.note = if copy_out(sql) { "Copied the SQL" } else { "Sent the SQL to the terminal's clipboard. If pasting gives nothing, install wl-clipboard or xclip." }
+                    p.failed = false
+                }
+                if p.pages.halt { halt.store(true, .Release) }
                 if std.mem.replace(mut p.errand, .None) is .Some(errand) {
-                    if docker is .Some(_) { let _ = errands.send(errand.clone()) } else {
+                    if errand is .Do(work) {
+                        halt.store(false, .Release)
+                        match ready(work) {
+                            .Ok(work) => { let _ = errands.send(.Do(work.clone())) },
+                            .Err(why) => {
+                                p.pages.working = false
+                                p.note = why.replace("\n", " ")
+                                p.failed = true
+                            },
+                        }
+                    } else if docker is .Some(_) { let _ = errands.send(errand.clone()) } else {
                         p.searching = false
                         p.note = "Docker is not installed, so there is nothing to search."
                         p.failed = true
@@ -210,13 +228,56 @@ priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
     }
 }
 
+/// The time as it goes into names, such as `2026-12-27-231500`.
+priv fn now_stamp() -> str needs { std.sys.Clock } {
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let there = std.time.local(now) catch { _ => std.time.utc(now) }
+    std.time.format_civil(there, "%Y-%m-%d-%H%M%S")
+}
+
+/// Completes `place` with its password, which only the main thread may look up.
+priv fn signed(place: Place) -> Place needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    match saved_config(place.saved) {
+        .Ok(config) => {
+            let out = place.clone()
+            out.config = config.clone()
+            out
+        },
+        .Err(why) => fail Trouble { why: why.clone() },
+    }
+}
+
+/// `work` with everything the background needs to do it.
+priv fn ready(work: Work) -> Result<Work, str> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        match work {
+            .List { place, folder } => .Ok(.List { place: signed(place)?, folder: folder.clone() }),
+            .Snap { place, note, stamp, folder } => .Ok(.Snap { place: signed(place)?, note: note.clone(), stamp: stamp.clone(), folder: folder.clone() }),
+            .BackUp { place, path, folder } => .Ok(.BackUp { place: signed(place)?, path: absolute(path), folder: folder.clone() }),
+            .Restore { place, copy, stamp, folder } => {
+                let from = copy.clone()
+                if from.kind is .Backup { from.name = absolute(copy.name) }
+                .Ok(.Restore { place: signed(place)?, copy: from, stamp: stamp.clone(), folder: folder.clone() })
+            },
+            .Delete { place, copy, folder } => .Ok(.Delete { place: signed(place)?, copy: copy.clone(), folder: folder.clone() }),
+            .Compare { first, second } => .Ok(.Compare { first: signed(first)?, second: signed(second)? }),
+        }
+    } catch { Trouble { why } => .Err(why.clone()) }
+}
+
 priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("blood-pg: $why")
     1
 }
 
 /// A connection to open: how, what to call it, and whether to keep it from changing anything.
-priv struct Goal { config: pg.Config, name: str, read_only: bool }
+priv struct Goal {
+    config: pg.Config
+    name: str
+    read_only: bool
+    /// SQL to put into the editor.
+    script: str = ""
+}
 
 priv fn goal_of(s: Saved) -> Result<Goal, str> needs { std.sys.Env, std.sys.Fs } {
     match saved_config(s) { .Ok(config) => .Ok(Goal { config: config.clone(), name: s.name.clone(), read_only: s.read_only }), .Err(why) => .Err(why.clone()) }
@@ -242,6 +303,7 @@ priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Do
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     let p = Picker { list: list.clone() }
+    p.pages.folder = std.path.join(std.sys.Env.var("HOME") ?? "", "blood-pg-backups")
     let kept: Vec<App> = []
     let next: Option<Goal> = first.clone()
     // Where the user is, to go back to from the list.
@@ -250,6 +312,23 @@ priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Do
         let .Some(goal) = next.clone() else {
             let status = show_picker(mut p, path, docker)
             if p.quit { return 0 }
+            if std.mem.replace(mut p.pages.open, .None) is .Some(s) {
+                let script = std.mem.replace(mut p.pages.script, "")
+                p.pages.at = .Connections
+                p.pages.place = .None
+                match goal_of(s) {
+                    .Ok(goal) => {
+                        let with = goal.clone()
+                        with.script = script
+                        next = .Some(with)
+                    },
+                    .Err(why) => {
+                        p.note = why.replace("\n", " ")
+                        p.failed = true
+                    },
+                }
+                continue
+            }
             let .Some(row) = p.chosen else {
                 if current is .None { return if status == 0 { 0 } else { 1 } }
                 next = current.clone()
@@ -266,10 +345,12 @@ priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Do
             continue
         }
         next = .None
-        match show_screen(goal.config, goal.name, goal.read_only, mut kept) {
+        match show_screen(goal.config, goal.name, goal.read_only, goal.script, mut kept) {
             .Status(code) => return code,
             .Switch => {
-                current = .Some(goal.clone())
+                let here = goal.clone()
+                here.script = ""
+                current = .Some(here)
                 p.back = goal.name.clone()
                 p.note = ""
             },

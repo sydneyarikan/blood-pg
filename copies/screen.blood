@@ -1,0 +1,373 @@
+/// The two pages behind the list of connections: the copies of one database, and how two
+/// databases differ.
+///
+/// The screen works in a circle, as everywhere in this program. A key arrives in [[page_key]],
+/// which changes the state in [[Pages]]. The draw functions then show that state, and nothing
+/// else. Slow work is not done here: [[do_this]] leaves a note in `p.errand`, `main.blood` gives
+/// it to a background task, and what comes of it arrives as a message in `picker_update`.
+/// This is why the tests can press keys and look at the screen without a server or Docker.
+namespace blood_pg
+
+@derive(Copy, Eq, Show)
+pub enum Page { Connections, Copies, Compare }
+
+/// What the bottom line asks for.
+@derive(Copy, Eq, Show)
+pub enum PageAsk { Note, BackupPath, RestorePath }
+
+pub enum PageSure { Restore(Copy), Delete(Copy) }
+
+/// The state of these pages.
+// Every field has a default, so `Pages {}` is a complete fresh state.
+pub struct Pages {
+    pub at: Page = .Connections
+    pub table: tui.kit.TableState = tui.kit.TableState {}
+    pub rows: u64 = 1
+    pub place: Option<Place> = .None
+    pub copies: Vec<Copy> = []
+    pub ask: Option<PageAsk> = .None
+    pub text: str = ""
+    pub sure: Option<PageSure> = .None
+    /// Something is being done, which `halt` asks to stop.
+    pub working: bool = false
+    pub halt: bool = false
+    /// The first of two databases to compare, once it is chosen.
+    pub from: Option<Place> = .None
+    pub first: Option<Place> = .None
+    pub second: Option<Place> = .None
+    pub first_items: Vec<Item> = []
+    pub second_items: Vec<Item> = []
+    pub found: Vec<Difference> = []
+    /// Open this instead of a row of the list, with `script` in its editor.
+    pub open: Option<Saved> = .None
+    pub script: str = ""
+    /// Text for the clipboard, which `main` passes on.
+    pub copied: Option<str> = .None
+    /// The time, such as `2026-12-27-231500`, and where backups go; `main` fills these in.
+    pub stamp: str = ""
+    pub folder: str = ""
+}
+
+/// The database behind a row, with the container it runs in.
+pub fn Picker.place(p: Picker, row: u64) -> Option<Place> {
+    let .Some(s) = p.target(row) else { return .None }
+    let out = Place { config: pg.Config { host: s.host.clone(), user: s.user.clone(), database: s.database.clone() }, saved: s }
+    for f in p.found {
+        let local = out.saved.host == "localhost" && f.host == "127.0.0.1"
+        if f.state is .Running && f.problem.is_empty() && f.port == out.saved.port && (f.host == out.saved.host || local) {
+            out.container = f.container.clone()
+            out.label = f.label.clone()
+        }
+    }
+    .Some(out)
+}
+
+/// Whether a row is a database that runs, as far as is known. If not, it says so.
+priv fn runs(mut p: Picker, row: u64) -> bool {
+    if p.found_at(row) is .Some(i) {
+        if !(p.found[i].state is .Running) || (!p.found[i].problem.is_empty() && row >= p.list.len()) {
+            tell(mut p, "${p.found[i].name} is not running. Open it with Enter to start it first.", true)
+            return false
+        }
+    }
+    true
+}
+
+priv fn do_this(mut p: Picker, work: Work) {
+    p.pages.working = true
+    p.pages.halt = false
+    tell(mut p, "Working…", false)
+    p.errand = .Some(.Do(work.clone()))
+}
+
+priv fn show_copies(mut p: Picker, row: u64) {
+    if !runs(mut p, row) { return }
+    let .Some(place) = p.place(row) else { return }
+    p.pages.at = .Copies
+    p.pages.place = .Some(place.clone())
+    p.pages.copies = []
+    p.pages.table = tui.kit.TableState {}
+    let folder = p.pages.folder.clone()
+    do_this(mut p, .List { place, folder })
+}
+
+/// Remembers the first database to compare, or compares it with this one.
+priv fn choose_to_compare(mut p: Picker, row: u64) {
+    if !runs(mut p, row) { return }
+    let .Some(place) = p.place(row) else { return }
+    // The same key does two things: without a first database it remembers this one, and the
+    // `else` part returns. Below it, `from` is certain to exist.
+    let .Some(from) = p.pages.from.clone() else {
+        tell(mut p, "Compare ${place.saved.name} with which one? Choose it and press Enter. Esc stops this.", false)
+        p.pages.from = .Some(place.clone())
+        return
+    }
+    if same_database(from, place) {
+        tell(mut p, "That is the same database. Choose another one.", true)
+        return
+    }
+    p.pages.from = .None
+    compare(mut p, from, place)
+}
+
+priv fn same_database(a: Place, b: Place) -> bool {
+    a.saved.host == b.saved.host && a.saved.port == b.saved.port && a.saved.database == b.saved.database
+}
+
+priv fn compare(mut p: Picker, first: Place, second: Place) {
+    p.pages.first = .Some(first.clone())
+    p.pages.second = .Some(second.clone())
+    do_this(mut p, .Compare { first: first.clone(), second: second.clone() })
+}
+
+priv fn show_differences(mut p: Picker) {
+    p.pages.found = differences(p.pages.first_items, p.pages.second_items)
+    p.pages.at = .Compare
+    p.pages.table = tui.kit.TableState {}
+}
+
+/// A snapshot as a database of its own.
+priv fn snapshot_place(p: Place, c: Copy) -> Place {
+    let out = p.clone()
+    out.saved.name = "${p.saved.name} at ${c.at}"
+    out.saved.database = c.name.clone()
+    out.config.database = c.name.clone()
+    out
+}
+
+priv fn copy_told(c: Copy) -> str { if c.kind is .Backup { "the backup of ${c.at}" } else { "the snapshot of ${c.at}" } }
+
+priv fn ask_page(mut p: Picker, what: PageAsk, text: str) {
+    p.note = ""
+    p.pages.ask = .Some(what)
+    p.pages.text = text.clone()
+}
+
+/// Asks before replacing the database with `c`.
+priv fn ask_restore(mut p: Picker, place: Place, c: Copy) {
+    if place.saved.read_only {
+        tell(mut p, "${place.saved.name} is read-only here. Go back with Esc and press w to allow changes.", true)
+        return
+    }
+    if c.kind is .Unfinished {
+        tell(mut p, "This snapshot was never finished. Delete it with d.", true)
+        return
+    }
+    let what = if c.at.is_empty() { c.name.clone() } else { copy_told(c) }
+    p.pages.sure = .Some(.Restore(c.clone()))
+    tell(mut p, "(y/n) Replace everything in ${place.saved.database} with $what? Newer changes are lost, and programs using it are disconnected.", true)
+}
+
+priv fn answer_page(mut p: Picker, what: PageAsk) {
+    let text = p.pages.text.trim()
+    p.pages.ask = .None
+    let .Some(place) = p.pages.place.clone() else { return }
+    let folder = p.pages.folder.clone()
+    let stamp = p.pages.stamp.clone()
+    match what {
+        .Note => do_this(mut p, .Snap { place, note: text, stamp, folder }),
+        .BackupPath => if !text.is_empty() { do_this(mut p, .BackUp { place, path: text, folder }) },
+        .RestorePath => if !text.is_empty() { ask_restore(mut p, place, Copy { kind: .Backup, name: text }) },
+    }
+}
+
+/// Esc or Ctrl-C stops what is being done; everything else has to wait.
+priv fn working_key(mut p: Picker, ev: terminal.Event) -> tui.Action {
+    if hit(ev, terminal.KEY_ESCAPE) || hit(ev, 'c', terminal.MOD_CTRL) {
+        p.pages.halt = true
+        tell(mut p, "Stopping…", false)
+        return .Redraw
+    }
+    .None
+}
+
+/// Keys for these pages. The list of connections has its own.
+priv fn page_key(mut p: Picker, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, .. } = ev else { return .None }
+    if p.pages.ask is .Some(what) {
+        if code == terminal.KEY_ESCAPE { p.pages.ask = .None }
+        else if code == terminal.KEY_ENTER { answer_page(mut p, what) }
+        else if edit_line(p.pages.text, code, mods) is .Some(text) { p.pages.text = text.clone() }
+        return .Redraw
+    }
+    // `replace` takes the question out and leaves `.None` behind, so that any key ends it and
+    // only `y` goes on. `is .Some(sure)` tests for a value and names it in one step.
+    if std.mem.replace(mut p.pages.sure, .None) is .Some(sure) {
+        tell(mut p, "", false)
+        let .Some(place) = p.pages.place.clone() else { return .Redraw }
+        if code == 'y' {
+            let folder = p.pages.folder.clone()
+            let stamp = p.pages.stamp.clone()
+            match sure {
+                .Restore(c) => do_this(mut p, .Restore { place, copy: c.clone(), stamp, folder }),
+                .Delete(c) => do_this(mut p, .Delete { place, copy: c.clone(), folder }),
+            }
+        }
+        return .Redraw
+    }
+    if hit(ev, terminal.KEY_ESCAPE) || hit(ev, 'q') {
+        p.note = ""
+        // A comparison with a snapshot was started from the page with copies.
+        p.pages.at = if p.pages.at is .Compare && p.pages.place is .Some(_) { .Copies } else { .Connections }
+        if p.pages.at is .Connections { p.pages.place = .None }
+        p.pages.table = tui.kit.TableState {}
+        return .Redraw
+    }
+    // The return value tells the screen what to do: draw again, do nothing, or close.
+    let here = p.pages.table.selected
+    if p.pages.at is .Compare {
+        if hit(ev, 'x') {
+            std.mem.swap(mut p.pages.first, mut p.pages.second)
+            std.mem.swap(mut p.pages.first_items, mut p.pages.second_items)
+            show_differences(mut p)
+            return .Redraw
+        }
+        if hit(ev, 'c') || hit(ev, terminal.KEY_ENTER) {
+            let .Some(first) = p.pages.first.clone() else { return .None }
+            let .Some(second) = p.pages.second.clone() else { return .None }
+            let sql = change_script(p.pages.first_items, p.pages.second_items, first.saved.name, second.saved.name)
+            if sql.is_empty() {
+                tell(mut p, "There is nothing to change.", false)
+                return .Redraw
+            }
+            if hit(ev, 'c') {
+                p.pages.copied = .Some(sql)
+                return .Redraw
+            }
+            p.pages.script = sql
+            p.pages.open = .Some(second.saved.clone())
+            return .Quit
+        }
+        let count = p.pages.found.len()
+        return if p.pages.table.handle_key(ev, count, p.pages.rows) { .Redraw } else { .None }
+    }
+    let .Some(place) = p.pages.place.clone() else { return .None }
+    if hit(ev, 'n') {
+        ask_page(mut p, .Note, "")
+        return .Redraw
+    }
+    if hit(ev, 'b') {
+        if place.container.is_empty() { tell(mut p, "Backups need a database in a container, because its pg_dump makes them.", true) }
+        else { ask_page(mut p, .BackupPath, std.path.join(p.pages.folder, "${backup_start(place)}${p.pages.stamp}.dump")) }
+        return .Redraw
+    }
+    if hit(ev, 'f') {
+        ask_page(mut p, .RestorePath, "")
+        return .Redraw
+    }
+    if here < p.pages.copies.len() {
+        let c = p.pages.copies[here].clone()
+        if hit(ev, terminal.KEY_ENTER) {
+            ask_restore(mut p, place, c)
+            return .Redraw
+        }
+        if hit(ev, 'd') {
+            tell(mut p, "(y/n) Delete ${copy_told(c)}? It cannot be brought back.", true)
+            p.pages.sure = .Some(.Delete(c))
+            return .Redraw
+        }
+        if hit(ev, 'o') || hit(ev, 'c') {
+            if !(c.kind is .Snapshot) {
+                tell(mut p, "Only snapshots can be opened and compared. Restore a backup to look into it.", true)
+                return .Redraw
+            }
+            let other = snapshot_place(place, c)
+            if hit(ev, 'c') {
+                compare(mut p, other, place)
+                return .Redraw
+            }
+            p.pages.open = .Some(other.saved.clone())
+            return .Quit
+        }
+    }
+    let count = p.pages.copies.len()
+    if p.pages.table.handle_key(ev, count, p.pages.rows) { .Redraw } else { .None }
+}
+
+priv fn draw_copies(mut p: Picker, mut v: tui.View<PickMsg>) {
+    let th = v.theme()
+    let name = match p.pages.place { .Some(place) => place.saved.name.clone(), .None => "" }
+    // `v` describes what is on screen, from top to bottom. `text_untrusted` is for text from
+    // outside, such as names from a database: it removes codes that could control the terminal.
+    v.text_untrusted("Copies of $name", width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+    let total = p.pages.copies.len()
+    p.pages.table.clamp(total, p.pages.rows)
+    if total == 0 && !p.pages.working { v.text("None yet. Press n for a snapshot on the same server, or b for a backup file.", height: .fixed(1), foreground: th.quiet.foreground) }
+    let (first, end) = p.pages.table.visible_bounds(total, p.pages.rows)
+    for i in first..end {
+        let c = p.pages.copies[i]
+        let on = i == p.pages.table.selected
+        // The braces hold what goes inside the row. `indexed` gives each row an identity.
+        v.indexed(i) { v =>
+            v.row_keyed("c", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text(match c.kind { .Snapshot => "snapshot", .Unfinished => "unfinished", .Backup => "backup" }, width: .fixed(10), height: .fixed(1), foreground: if c.kind is .Unfinished { th.danger.foreground } else { th.accent.foreground }, bold: on)
+                v.text_untrusted(c.at, width: .fixed(19), height: .fixed(1), foreground: th.text.foreground)
+                v.text_untrusted(c.size, width: .fixed(9), height: .fixed(1), align: .End, foreground: th.quiet.foreground)
+                v.text_untrusted(if c.kind is .Backup { c.name.clone() } else { c.note.clone() }, width: .Fill, height: .fixed(1), cut: if c.kind is .Backup { .Middle } else { .Right }, foreground: th.text.foreground)
+            }
+            v.on_click(.PickPage(i))
+        }
+    }
+}
+
+priv fn draw_compare(mut p: Picker, mut v: tui.View<PickMsg>) {
+    let th = v.theme()
+    let first = match p.pages.first { .Some(x) => x.saved.name.clone(), .None => "" }
+    let second = match p.pages.second { .Some(x) => x.saved.name.clone(), .None => "" }
+    let total = p.pages.found.len()
+    let (missing, extra, changed) = (0u64, 0u64, 0u64)
+    for d in p.pages.found { match d.what { .Missing => missing += 1, .Extra => extra += 1, .Changed => changed += 1 } }
+    v.text_untrusted("$second, compared with $first", width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+    if total == 0 {
+        v.text("They have the same tables, columns, indexes, views and functions.", width: .Fill, height: .fixed(1), foreground: th.ok.foreground)
+        return
+    }
+    v.text("$missing missing, $extra extra, $changed different", width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+    // The last lines show the selected difference in full.
+    let below = if p.pages.rows > 9 { std.num.min(p.pages.rows / 2, 14) } else { 0 }
+    let rows = std.num.max(p.pages.rows - below, 2) - 1
+    p.pages.table.clamp(total, rows)
+    let (from, end) = p.pages.table.visible_bounds(total, rows)
+    for i in from..end {
+        let d = p.pages.found[i]
+        let on = i == p.pages.table.selected
+        let (word, pen) = match d.what { .Missing => ("missing", th.warn), .Extra => ("extra", th.link), .Changed => ("different", th.accent) }
+        v.indexed(i) { v =>
+            v.row_keyed("d", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text(word, width: .fixed(9), height: .fixed(1), foreground: pen.foreground, bold: on)
+                v.text(d.kind, width: .fixed(17), height: .fixed(1), foreground: th.quiet.foreground)
+                v.text_untrusted(d.name, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+            }
+            v.on_click(.PickPage(i))
+        }
+    }
+    if below == 0 { return }
+    v.text("", width: .Fill, height: .Fill)
+    let d = p.pages.found[p.pages.table.selected]
+    let room = std.num.max(v.width().to_u64(), 24) - 20
+    let left = below - 1
+    for (name, text) in [(first.clone(), d.first.clone()), (second.clone(), d.second.clone())] {
+        if left == 0 { break }
+        v.text_untrusted("$name:", width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+        left -= 1
+        let lines: Vec<str> = if text.is_empty() { [if (name == first) == (d.what is .Extra) { "does not have it" } else { "has it" }] } else { wrap(text, room) }
+        let most = std.num.min(lines.len(), std.num.max((below - 3) / 2, 1))
+        for i in 0..std.num.min(most, left) {
+            v.text_untrusted("  ${if i + 1 == most && lines.len() > most { "…" } else { lines[i].clone() }}", width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+        }
+        left -= std.num.min(most, left)
+    }
+}
+
+priv fn pick_hint(key: str, label: str) -> tui.kit.KeyHint { tui.kit.KeyHint { key: key.clone(), label: label.clone() } }
+
+/// The keys that work now, or none if the list's own do.
+priv fn page_hints(p: Picker) -> Vec<tui.kit.KeyHint> {
+    if p.pages.working { return [pick_hint("esc", "stop")] }
+    if p.pages.ask is .Some(_) { return [pick_hint("enter", "go on"), pick_hint("esc", "never mind")] }
+    if p.pages.sure is .Some(_) { return [pick_hint("y", "yes"), pick_hint("n", "no")] }
+    if p.pages.at is .Copies { return [pick_hint("n", "new snapshot"), pick_hint("b", "back up to a file"), pick_hint("enter", "restore"), pick_hint("f", "restore a file"), pick_hint("c", "compare with now"), pick_hint("o", "open"), pick_hint("d", "delete"), pick_hint("esc", "back")] }
+    if p.pages.at is .Compare { return [pick_hint("enter", "open with the SQL to fix it"), pick_hint("c", "copy that SQL"), pick_hint("x", "swap them"), pick_hint("↑↓", "move"), pick_hint("esc", "back")] }
+    if p.pages.from is .Some(_) { return [pick_hint("enter", "compare with this one"), pick_hint("esc", "never mind")] }
+    []
+}
