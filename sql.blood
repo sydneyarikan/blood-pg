@@ -1,0 +1,144 @@
+/// Just enough SQL scanning to tell which statements can be read a page at a time.
+namespace blood_pg
+
+priv fn is_word_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
+
+priv fn is_word_byte(b: u8) -> bool { is_word_start(b) || (b >= '0' && b <= '9') || b == '$' }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Past the closing quote of the text that opens at `at`, or the end when it is never closed.
+priv fn quote_end(sql: str, at: u64, escapes: bool) -> u64 {
+    let quote = sql.byte(at)
+    let i = at + 1
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if escapes && b == '\\' {
+            i += 2
+        } else if b == quote {
+            if i + 1 < sql.len() && sql.byte(i + 1) == quote { i += 2 } else { return i + 1 }
+        } else {
+            i += 1
+        }
+    }
+    sql.len()
+}
+
+/// Past the `$tag$ ... $tag$` text that opens at `at`, or `at + 1` when none does.
+priv fn dollar_end(sql: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < sql.len() && is_word_byte(sql.byte(i)) && sql.byte(i) != '$' { i += 1 }
+    if i >= sql.len() || sql.byte(i) != '$' { return at + 1 }
+    if i > at + 1 && !is_word_start(sql.byte(at + 1)) { return at + 1 }
+    let tag = sql[at..i + 1].clone()
+    let close = sql.find_from(tag, i + 1) ?? sql.len()
+    std.num.min(close + tag.len(), sql.len())
+}
+
+/// Past the comment that opens at `at`, or `at` when none does. Block comments nest.
+priv fn comment_end(sql: str, at: u64) -> u64 {
+    let n = sql.len()
+    if at + 1 >= n { return at }
+    let i = at + 2
+    if sql.byte(at) == '-' && sql.byte(at + 1) == '-' {
+        while i < n && sql.byte(i) != '\n' { i += 1 }
+        return i
+    }
+    if sql.byte(at) != '/' || sql.byte(at + 1) != '*' { return at }
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if i + 1 < n && sql.byte(i) == '/' && sql.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if i + 1 < n && sql.byte(i) == '*' && sql.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+/// `sql` without its last semicolon when it is one query that a cursor can read, else `None`.
+/// When unsure it answers `None`, and the statement then runs the ordinary way.
+pub fn pageable(sql: str) -> Option<str> {
+    let first: str = ""
+    let stop: Option<u64> = .None
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        let past = comment_end(sql, i)
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        if past > i {
+            i = past
+            continue
+        }
+        if b == ';' {
+            if stop is .None { stop = .Some(i) }
+            i += 1
+            continue
+        }
+        // More text after the semicolon: several statements.
+        if stop is .Some(_) { return .None }
+        if is_word_start(b) {
+            let start = i
+            while i < sql.len() && is_word_byte(sql.byte(i)) { i += 1 }
+            let word = sql[start..i].lower()
+            if i < sql.len() && sql.byte(i) == '\'' && word == "e" {
+                i = quote_end(sql, i, true)
+            }
+            if first.is_empty() {
+                if word != "select" && word != "with" && word != "values" && word != "table" { return .None }
+                first = word.clone()
+            }
+            // `SELECT INTO` creates a table, and `WITH` can hold statements that write.
+            if word == "into" { return .None }
+            if first == "with" && (word == "insert" || word == "update" || word == "delete" || word == "merge") { return .None }
+            continue
+        }
+        if first.is_empty() { return .None }
+        if b == '\'' || b == '"' {
+            i = quote_end(sql, i, false)
+        } else if b == '$' {
+            i = dollar_end(sql, i)
+        } else if b >= '0' && b <= '9' {
+            while i < sql.len() && is_word_byte(sql.byte(i)) { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    if first.is_empty() { return .None }
+    let end = match stop { .Some(at) => at, .None => sql.len() }
+    .Some(sql[..end].clone())
+}
+
+/// `name` as a quoted SQL identifier.
+pub fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// `text` as a SQL string.
+pub fn literal(text: str) -> str {
+    let body = text.replace("'", "''")
+    if body.contains("\\") { "E'${body.replace("\\", "\\\\")}'" } else { "'$body'" }
+}
+
+/// The line and column, from 1, of the `position`th character, also from 1.
+pub fn line_and_column(sql: str, position: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let column: u64 = 1
+    let at: u64 = 1
+    for c in sql.chars() {
+        if at >= position { break }
+        if c == '\n' {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+        at += 1
+    }
+    (line, column)
+}

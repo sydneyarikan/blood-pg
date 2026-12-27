@@ -1,0 +1,195 @@
+/// `blood-pg [URL]`: a PostgreSQL client for the terminal.
+namespace blood_pg
+
+priv const USAGE: str = "usage: blood-pg [NAME | postgres://USER@HOST:PORT/DATABASE]\n\nWithout arguments it lists your saved connections; NAME opens one of them directly.\nIf PGHOST, PGUSER or PGDATABASE is set, it connects there instead, also using PGPORT and PGSSLMODE.\nPGPASSWORD is used whenever a URL has no password.\n"
+
+/// Where to connect: `url` when there is one, else the usual `PG*` variables.
+pub fn read_config(url: str) -> pg.Config needs { std.sys.Env } fails { pg.Error } {
+    let password = std.sys.Env.var("PGPASSWORD") ?? ""
+    let config = if !url.is_empty() {
+        pg.Config.from_url(url)?
+    } else {
+        let host = std.sys.Env.var("PGHOST") ?? "127.0.0.1"
+        if host.starts_with("/") { fail pg.Error.Config("PGHOST is a Unix socket, and the driver only speaks TCP; try PGHOST=127.0.0.1") }
+        let user = std.sys.Env.var("PGUSER") ?? std.sys.Env.var("USER") ?? "postgres"
+        let port_text = std.sys.Env.var("PGPORT") ?? "5432"
+        let port = std.num.parse_u64(port_text) ?? 0
+        if port == 0 || port > 65535 { fail pg.Error.Config("PGPORT is not a port: $port_text") }
+        let mode = std.sys.Env.var("PGSSLMODE") ?? "prefer"
+        let .Some(sslmode) = parse_sslmode(mode) else { fail pg.Error.Config("PGSSLMODE must be disable, prefer, require or verify-full, not $mode") }
+        let database = std.sys.Env.var("PGDATABASE") ?? user.clone()
+        pg.Config { host, port: port.to_u16(), user, database, sslmode }
+    }
+    if config.password.is_empty() { config.password = password }
+    if config.application_name.is_empty() { config.application_name = "blood-pg" }
+    config
+}
+
+/// Hands over what the last event asked for.
+priv fn pass_on(mut a: App, jobs: std.sync.Channel<Job>, cancels: std.sync.Channel<u32>) {
+    for job in std.mem.take(mut a.jobs) { let _ = jobs.send(job.clone()) }
+    if a.cancel {
+        a.cancel = false
+        let _ = cancels.send(a.pid)
+    }
+}
+
+/// How a session ended: the exit status, or why it never connected.
+priv enum Ended { Status(u8), Unreachable(str) }
+
+priv fn show_screen(config: pg.Config, name: str, read_only: bool) -> Ended
+    needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    // The tick keeps the time of a running query moving.
+    let run = tui.RunConfig { title: "blood-pg", tick_ms: 100 }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), run)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    // Unbounded, so that a task never waits for a screen that has closed.
+    let news = std.sync.Channel.new<Msg>(0)
+    defer std.sync.Channel.release(news)
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(jobs)
+    let cancels = std.sync.Channel.new<u32>(0)
+    defer std.sync.Channel.release(cancels)
+    let waker = wake.waker()
+    let address = "${config.user}@${config.host}:${config.port}/${config.database}"
+    let app = App { place: if name.is_empty() { address } else { "$name · $address" }, read_only }
+    let status = scope {
+        let worker = fork { serve(config, jobs, news, waker) }
+        let canceller = fork { serve_cancels(config, cancels, news, waker) }
+        let status = tui.run(
+            mut rt, mut app, run, wake, news,
+            { mut a, mut v => draw(mut a, mut v) },
+            { mut a, move msg =>
+                let action = update(mut a, move msg)
+                pass_on(mut a, jobs, cancels)
+                action
+            },
+            { mut a, ev, raw =>
+                let action = on_event(mut a, ev, raw)
+                pass_on(mut a, jobs, cancels)
+                action
+            },
+        )
+        std.sync.Channel.close(cancels)
+        std.sync.Channel.close(jobs)
+        if app.busy && app.fatal is .None {
+            // Hanging up would leave the query running on the server, so stop it there first.
+            if app.pid != 0 { let _ = cancel_backend(config, app.pid) }
+            std.tasks.Task.cancel(move worker)
+        } else {
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.tasks.Task.cancel(move canceller)
+        status
+    }
+    if app.fatal is .Some(why) {
+        return .Unreachable("cannot connect to ${terminal.sanitize_visible(app.place)}: ${terminal.sanitize_visible(why)}")
+    }
+    .Status(if status == 0 { 0 } else { 1 })
+}
+
+/// Shows the saved connections until one is chosen, saving changes as they are made.
+priv fn show_picker(mut p: Picker, path: str) -> i32
+    needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+{
+    let run = tui.RunConfig { title: "blood-pg" }
+    let rt = tui.Runtime.new<PickMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), run)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let news = std.sync.Channel.new<PickMsg>(1)
+    defer std.sync.Channel.release(news)
+    p.chosen = .None
+    tui.run(
+        mut rt, mut p, run, wake, news,
+        { mut p, mut v => draw_picker(mut p, mut v) },
+        { mut p, move msg => picker_update(mut p, move msg) },
+        { mut p, ev, raw =>
+            let action = picker_event(mut p, ev, raw)
+            if p.changed {
+                p.changed = false
+                if store_saved(path, p.list) is .Some(why) {
+                    p.note = why.clone()
+                    p.failed = true
+                }
+            }
+            action
+        },
+    )
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-pg: $why")
+    1
+}
+
+/// Opens the connection called `name`, or lets the user pick when it is empty.
+priv fn open_saved(name: str) -> u8
+    needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    let .Some(path) = saved_path() else { return complain("HOME is not set, so there are no saved connections") }
+    let list: Vec<Saved> = match load_saved(path) {
+        .Ok(list) => list.clone(),
+        .Err(why) => return complain(why),
+    }
+    if !name.is_empty() {
+        for s in list {
+            if s.name != name { continue }
+            return match saved_config(s) {
+                .Err(why) => complain(why),
+                .Ok(config) => match show_screen(config, s.name, s.read_only) {
+                    .Status(code) => code,
+                    .Unreachable(why) => complain(why),
+                },
+            }
+        }
+        return complain("there is no saved connection called ${terminal.sanitize_visible(name)}; run blood-pg to see them")
+    }
+    let p = Picker { list }
+    while true {
+        let status = show_picker(mut p, path)
+        let .Some(row) = p.chosen else { return if status == 0 { 0 } else { 1 } }
+        let s = p.list[row].clone()
+        // A connection that fails leads back to the list, where it can be corrected.
+        let problem = match saved_config(s) {
+            .Err(why) => why.clone(),
+            .Ok(config) => match show_screen(config, s.name, s.read_only) {
+                .Status(code) => return code,
+                .Unreachable(why) => why.clone(),
+            },
+        }
+        p.note = problem.replace("\n", " ")
+        p.failed = true
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let args = std.os.args()
+        if args.len() > 1 || (args.len() == 1 && args[0].starts_with("-")) {
+            let help = args.len() == 1 && (args[0] == "-h" || args[0] == "--help")
+            std.sys.Stdio.eprintln(USAGE)
+            return if help { 0 } else { 2 }
+        }
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("blood-pg: needs a terminal")
+            return 2
+        }
+        let target = if args.len() == 1 { args[0].clone() } else { "" }
+        let from_env = std.sys.Env.var("PGHOST").is_some() || std.sys.Env.var("PGUSER").is_some() || std.sys.Env.var("PGDATABASE").is_some()
+        if !target.contains("://") && !(target.is_empty() && from_env) { return open_saved(target) }
+        try {
+            match show_screen(read_config(target)?, "", false) {
+                .Status(code) => code,
+                .Unreachable(why) => complain(why),
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-pg: ${explain(e, "", std.u64.MAX)}")
+                2
+            }
+        }
+    }
+}

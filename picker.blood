@@ -1,0 +1,271 @@
+/// The list of saved connections, and the form that adds or changes one.
+namespace blood_pg
+
+pub enum PickMsg { Pick(u64), Field(u64) }
+
+priv const LABELS: [str; 9] = ["Name", "Host", "Port", "User", "Database", "Password", "or .env file", "  variable in it", "SSL mode"]
+priv const NAME: u64 = 0
+priv const HOST: u64 = 1
+priv const PORT: u64 = 2
+priv const USER: u64 = 3
+priv const DATABASE: u64 = 4
+priv const PASSWORD: u64 = 5
+priv const ENV_FILE: u64 = 6
+priv const ENV_NAME: u64 = 7
+priv const SSL: u64 = 8
+/// The read-only switch comes after the text fields.
+priv const READ_ONLY: u64 = 9
+
+pub struct Form {
+    pub texts: Vec<str>
+    pub read_only: bool
+    pub at: u64 = 0
+    /// Which connection this changes; none when it adds one.
+    pub changes: Option<u64> = .None
+}
+
+pub struct Picker {
+    pub list: Vec<Saved>
+    pub table: tui.kit.TableState = tui.kit.TableState {}
+    pub form: Option<Form> = .None
+    pub deleting: bool = false
+    pub note: str = ""
+    pub failed: bool = false
+    /// The connection to open.
+    pub chosen: Option<u64> = .None
+    /// The list changed, and `main` has to save it.
+    pub changed: bool = false
+    pub rows: u64 = 1
+}
+
+priv fn form_of(s: Saved, changes: Option<u64>) -> Form {
+    Form {
+        texts: [s.name.clone(), s.host.clone(), "${s.port}", s.user.clone(), s.database.clone(), s.password.clone(), s.env_file.clone(), s.env_name.clone(), s.sslmode.clone()],
+        read_only: s.read_only, changes,
+    }
+}
+
+/// The connection the form describes, or what is wrong with it.
+priv fn finish_form(f: Form, list: Vec<Saved>) -> Result<Saved, str> {
+    let t: Vec<str> = []
+    // A password may start or end with a space.
+    for i in 0..f.texts.len() { t.push(if i == PASSWORD { f.texts[i].clone() } else { f.texts[i].trim() }) }
+    if t[NAME].is_empty() { return .Err("Give it a name") }
+    if t[NAME].starts_with("-") || t[NAME].contains("://") { return .Err("That name would look like an option or a URL") }
+    for i in 0..list.len() {
+        if list[i].name == t[NAME] && f.changes != .Some(i) { return .Err("${t[NAME]} already exists") }
+    }
+    if t[HOST].is_empty() { return .Err("Host is missing") }
+    if t[HOST].starts_with("/") { return .Err("Unix sockets are not supported; use 127.0.0.1") }
+    let port = std.num.parse_u64(t[PORT]) ?? 0
+    if port == 0 || port > 65535 { return .Err("Port must be between 1 and 65535") }
+    if t[USER].is_empty() { return .Err("User is missing") }
+    if !t[PASSWORD].is_empty() && !t[ENV_FILE].is_empty() { return .Err("Use either a password or an .env file") }
+    if !t[ENV_FILE].is_empty() && !t[ENV_FILE].starts_with("/") && !t[ENV_FILE].starts_with("~/") {
+        return .Err("Start the .env file's path with / or ~/")
+    }
+    if parse_sslmode(t[SSL]) is .None { return .Err("SSL mode is disable, prefer, require or verify-full") }
+    .Ok(Saved {
+        name: t[NAME].clone(), host: t[HOST].clone(), port, user: t[USER].clone(),
+        database: if t[DATABASE].is_empty() { t[USER].clone() } else { t[DATABASE].clone() },
+        password: t[PASSWORD].clone(), env_file: t[ENV_FILE].clone(),
+        env_name: if t[ENV_NAME].is_empty() { "DB_PASSWORD" } else { t[ENV_NAME].clone() },
+        sslmode: t[SSL].clone(), read_only: f.read_only,
+    })
+}
+
+priv fn tell(mut p: Picker, note: str, failed: bool) {
+    p.note = note.clone()
+    p.failed = failed
+}
+
+priv fn save_form(mut p: Picker) {
+    let .Some(f) = p.form.clone() else { return }
+    match finish_form(f, p.list) {
+        .Err(why) => tell(mut p, why, true),
+        .Ok(s) => {
+            tell(mut p, "Saved ${s.name}", false)
+            let row = f.changes ?? p.list.len()
+            if row < p.list.len() { p.list[row] = s.clone() } else { p.list.push(s.clone()) }
+            p.table.select(row, p.list.len(), p.rows)
+            p.form = .None
+            p.changed = true
+        },
+    }
+}
+
+/// Adds typed or pasted text to the current field.
+priv fn type_into(mut p: Picker, text: str) {
+    if p.form.clone() is .Some(f) {
+        if f.at < f.texts.len() { f.texts[f.at].push(text) }
+        p.form = .Some(f)
+    }
+}
+
+priv fn form_key(mut p: Picker, code: u32, mods: u8) -> tui.Action {
+    let .Some(f) = p.form.clone() else { return .None }
+    let count = f.texts.len() + 1
+    p.note = ""
+    if code == terminal.KEY_ESCAPE {
+        p.form = .None
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        save_form(mut p)
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0) {
+        f.at = (f.at + count - 1) % count
+    } else if code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
+        f.at = (f.at + 1) % count
+    } else if f.at == READ_ONLY {
+        if code == ' ' { f.read_only = !f.read_only }
+    } else if code == terminal.KEY_BACKSPACE {
+        let end = f.texts[f.at].len()
+        if end > 0 { f.texts[f.at] = f.texts[f.at][..f.texts[f.at].floor_char_boundary(end - 1)].clone() }
+    } else if code == 'u' && (mods & terminal.MOD_CTRL) != 0 {
+        f.texts[f.at] = ""
+    } else if is_text(code) && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+        std.text.push_scalar(mut f.texts[f.at], code)
+    } else {
+        return .None
+    }
+    p.form = .Some(f)
+    .Redraw
+}
+
+pub fn picker_update(mut p: Picker, move msg: PickMsg) -> tui.Action {
+    match move msg {
+        .Pick(row) => {
+            if p.deleting { return .None }
+            if p.table.selected == row {
+                p.chosen = .Some(row)
+                return .Quit
+            }
+            p.table.select(row, p.list.len(), p.rows)
+        },
+        .Field(at) => if p.form.clone() is .Some(f) {
+            f.at = at
+            p.form = .Some(f)
+        },
+    }
+    .Redraw
+}
+
+pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    if ev is .Paste { span } {
+        let from = span.off.to_u64()
+        let text = std.text.from_utf8_slice(raw[from..from + span.len.to_u64()]) ?? ""
+        // Fields are one line, and a copied value often ends with a line break.
+        type_into(mut p, terminal.sanitize(text.replace("\n", "").replace("\r", "")))
+        return .Redraw
+    }
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if hit(ev, 'q', terminal.MOD_CTRL) || hit(ev, 'c', terminal.MOD_CTRL) { return .Quit }
+    if p.form is .Some(_) { return form_key(mut p, code, mods) }
+    let here = p.table.selected
+    let any = here < p.list.len()
+    if p.deleting {
+        p.deleting = false
+        tell(mut p, "", false)
+        if hit(ev, 'y') && any {
+            tell(mut p, "Removed ${p.list[here].name}", false)
+            let _ = try p.list.remove(here)
+            p.table.clamp(p.list.len(), p.rows)
+            p.changed = true
+        }
+        return .Redraw
+    }
+    if hit(ev, 'q') || hit(ev, terminal.KEY_ESCAPE) { return .Quit }
+    if hit(ev, 'a') {
+        p.note = ""
+        p.form = .Some(form_of(Saved { name: "", user: "", database: "" }, .None))
+    } else if !any {
+        return .None
+    } else if hit(ev, terminal.KEY_ENTER) {
+        p.chosen = .Some(here)
+        return .Quit
+    } else if hit(ev, 'e') {
+        p.note = ""
+        p.form = .Some(form_of(p.list[here], .Some(here)))
+    } else if hit(ev, 'w') {
+        p.list[here].read_only = !p.list[here].read_only
+        p.changed = true
+        tell(mut p, if p.list[here].read_only { "${p.list[here].name} is now read-only" } else { "${p.list[here].name} can now be changed" }, false)
+    } else if hit(ev, 'd') {
+        p.deleting = true
+        tell(mut p, "Remove ${p.list[here].name} from this list? The database itself is not touched. (y/n)", true)
+    } else if !p.table.handle_key(ev, p.list.len(), p.rows) {
+        return .None
+    }
+    .Redraw
+}
+
+priv fn draw_form(f: Form, mut v: tui.View<PickMsg>) {
+    let th = v.theme()
+    v.text(if f.changes is .None { "New connection" } else { "Change connection" }, height: .fixed(1), foreground: th.title.foreground, bold: true)
+    for i in 0..LABELS.len() + 1 {
+        let on = i == f.at
+        v.indexed(i) { v =>
+            v.row_keyed("f", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text(if i == READ_ONLY { "Read-only" } else { LABELS[i] }, width: .fixed(16), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.quiet.foreground })
+                if i == READ_ONLY {
+                    v.text(if f.read_only { "[x] the server refuses changes" } else { "[ ] changes are allowed" }, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                } else {
+                    let shown: str = ""
+                    if i == PASSWORD { for _c in f.texts[i].chars() { shown.push("•") } } else { shown = f.texts[i].clone() }
+                    v.text_untrusted("$shown${if on { "▏" } else { "" }}", width: .Fill, height: .fixed(1), cut: .Left, foreground: th.text.foreground)
+                }
+            }
+            v.on_click(.Field(i))
+        }
+    }
+}
+
+priv fn draw_saved(p: Picker, mut v: tui.View<PickMsg>) {
+    let th = v.theme()
+    v.text("Connections", height: .fixed(1), foreground: th.title.foreground, bold: true)
+    if p.list.is_empty() { v.text("None yet. Press a to add one.", height: .fixed(1), foreground: th.quiet.foreground) }
+    let (first, end) = p.table.visible_bounds(p.list.len(), p.rows)
+    for i in first..end {
+        let s = p.list[i]
+        let on = i == p.table.selected
+        v.indexed(i) { v =>
+            v.row_keyed("s", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                v.text_untrusted(s.name, width: .fixed(20), height: .fixed(1), foreground: th.accent.foreground, bold: on)
+                v.text_untrusted("${s.user}@${s.host}:${s.port}/${s.database}", width: .Fill, height: .fixed(1), foreground: th.text.foreground, cut: .Middle)
+                if s.read_only { v.text("read-only", height: .fixed(1), foreground: th.ok.foreground) }
+            }
+            v.on_click(.Pick(i))
+        }
+    }
+}
+
+pub fn draw_picker(mut p: Picker, mut v: tui.View<PickMsg>) {
+    let th = v.theme()
+    let cols = v.width().to_u64()
+    let height = v.height().to_u64()
+    p.rows = if height > 6 { height - 6 } else { 1 }
+    p.table.clamp(p.list.len(), p.rows)
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { v =>
+            v.text("blood-pg", foreground: th.accent.foreground, bold: true)
+        }
+        v.col(width: .Fill, height: .Fill, border: .Rounded, border_color: th.border_focus, padding: .x(1), clip: true) { mut v =>
+            match p.form { .Some(f) => draw_form(f, mut v), .None => draw_saved(p, mut v) }
+        }
+        v.row(width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { v =>
+            v.text_untrusted(p.note, width: .Fill, height: .fixed(1), foreground: if p.failed { th.danger.foreground } else { th.ok.foreground })
+        }
+        let keys: Vec<tui.kit.KeyHint> = if p.form is .Some(_) { [
+            tui.kit.KeyHint { key: "tab", label: "next field" }, tui.kit.KeyHint { key: "space", label: "switch read-only" },
+            tui.kit.KeyHint { key: "enter", label: "save" }, tui.kit.KeyHint { key: "esc", label: "back" },
+        ] } else { [
+            tui.kit.KeyHint { key: "enter", label: "open" }, tui.kit.KeyHint { key: "a", label: "add" },
+            tui.kit.KeyHint { key: "e", label: "edit" }, tui.kit.KeyHint { key: "w", label: "read-only on/off" },
+            tui.kit.KeyHint { key: "d", label: "remove" }, tui.kit.KeyHint { key: "q", label: "quit" },
+        ] }
+        tui.kit.key_hints(mut v, "hints", fitting(move keys, cols))
+    }
+}

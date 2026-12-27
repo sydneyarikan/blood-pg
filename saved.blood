@@ -1,0 +1,111 @@
+/// Saved connections: how they are stored, and how one becomes a connection.
+namespace blood_pg
+
+@derive(std.Json, Eq)
+pub struct Saved {
+    pub name: str
+    pub host: str = "127.0.0.1"
+    pub port: u64 = 5432
+    pub user: str
+    pub database: str
+    pub password: str = ""
+    /// A file of `NAME=value` lines to read the password from each time, instead of storing it.
+    pub env_file: str = ""
+    pub env_name: str = "DB_PASSWORD"
+    pub sslmode: str = "prefer"
+    pub read_only: bool = false
+}
+
+@derive(std.Json)
+priv struct SavedFile { connections: Vec<Saved> }
+
+pub fn parse_sslmode(mode: str) -> Option<pg.SslMode> {
+    if mode == "disable" { .Some(.Disable) } else if mode == "prefer" { .Some(.Prefer) }
+    else if mode == "require" { .Some(.Require) } else if mode == "verify-full" { .Some(.VerifyFull) } else { .None }
+}
+
+/// The value of `name` in the text of an `.env` file. The last one wins, as when a shell reads it.
+pub fn env_value(text: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("export ") { line = line[7..].clone().trim() }
+        let Option.Some(eq) = (try line.find("=")).ok() else { continue }
+        if line[..eq].clone().trim() != name { continue }
+        let value = line[eq + 1..].clone().trim()
+        let n = value.len()
+        if n > 0 && (value.byte(0) == '"' || value.byte(0) == '\'') {
+            let close = value.find_from(value[..1].clone(), 1) ?? n
+            value = value[1..close].clone()
+        } else if (try value.find(" #")).ok() is .Some(note) {
+            value = value[..note].clone().trim()
+        }
+        found = .Some(value)
+    }
+    found
+}
+
+/// `path` with a leading `~` replaced by the home folder.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if path.starts_with("~/") && !home.is_empty() { std.path.join(home, path[2..].clone()) } else { path.clone() }
+}
+
+/// Where the connections are kept, or `None` without a home folder.
+pub fn saved_path() -> Option<str> needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if base.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return .None }
+        base = std.path.join(home, ".config")
+    }
+    .Some(std.path.join(base, "blood-pg/connections.json"))
+}
+
+/// Reads the saved connections, or says why it cannot. A missing file means there are none yet.
+pub fn load_saved(path: str) -> Result<Vec<Saved>, str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .Ok([]) }
+        let file = std.json.decode<SavedFile>(std.sys.Fs.read_text(path)?)?
+        .Ok(file.connections.clone())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read $path: $kind"),
+        std.Malformed { .. } => .Err("$path is not UTF-8 text"),
+        std.json.Bad { .. } => .Err("$path is not valid; fix or remove it"),
+    }
+}
+
+/// Replaces the saved connections, and says what went wrong if it fails. The file may hold
+/// passwords, so a new one is readable only by its owner.
+pub fn store_saved(path: str, list: Vec<Saved>) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let text = std.json.format_pretty(std.json.encode(SavedFile { connections: list.clone() }))?
+        std.sys.Fs.write(path, std.bytes.of_str("$text\n"))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => Option.Some("cannot save $path: $kind"),
+        std.json.Bad { .. } => Option.Some("cannot save $path"),
+    }
+}
+
+/// How to connect to `s`, or why that is not possible.
+pub fn saved_config(s: Saved) -> Result<pg.Config, str> needs { std.sys.Env, std.sys.Fs } {
+    let password = s.password.clone()
+    if !s.env_file.is_empty() {
+        let text = try { std.sys.Fs.read_text(expand_home(s.env_file))? } catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot read ${s.env_file}: $kind"),
+            std.Malformed { .. } => return .Err("${s.env_file} is not UTF-8 text"),
+        }
+        let .Some(value) = env_value(text, s.env_name) else { return .Err("${s.env_file} has no ${s.env_name}") }
+        password = value.clone()
+    }
+    let .Some(sslmode) = parse_sslmode(s.sslmode) else { return .Err("unknown SSL mode ${s.sslmode}") }
+    if s.port == 0 || s.port > 65535 { return .Err("${s.port} is not a port") }
+    .Ok(pg.Config {
+        host: s.host.clone(), port: s.port.to_u16(), user: s.user.clone(), password, database: s.database.clone(), sslmode,
+        application_name: "blood-pg",
+        // The server then starts every transaction read-only, so it is the server that refuses.
+        options: if s.read_only { "-c default_transaction_read_only=on" } else { "" },
+    })
+}

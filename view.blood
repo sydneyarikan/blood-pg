@@ -1,0 +1,308 @@
+/// How the screen is drawn.
+namespace blood_pg
+
+priv const SIDE_WIDTH: u16 = 30
+priv const PAD: u8 = 1
+
+priv fn tone_pen(th: tui.Theme, tone: syntax.Tone) -> Option<tui.InkPen> {
+    match tone {
+        .Keyword => .Some(th.accent),
+        .StringLit => .Some(th.ok),
+        .Number | .Constant => .Some(th.warn),
+        .Comment => .Some(th.faint),
+        .Type | .Function => .Some(th.link),
+        _ => .None,
+    }
+}
+
+/// Colours the SQL just drawn.
+priv fn highlight(sql: str, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let lexer = syntax.start("sql")
+    let from: u64 = 0
+    let spans: Vec<syntax.Span> = []
+    while from <= sql.len() {
+        let end = sql.find_from("\n", from) ?? sql.len()
+        spans.clear()
+        syntax.lex_line(mut lexer, sql[from..end], mut spans)
+        for s in spans {
+            if s.end > s.start && tone_pen(th, s.tone) is .Some(pen) {
+                v.input_span((from + s.start).to_u32(), (s.end - s.start).to_u32(), tui.Style.from_pen(pen))
+            }
+        }
+        from = end + 1
+    }
+}
+
+priv fn draw_header(a: App, wide: bool, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(PAD)) { v =>
+        v.text("blood-pg", foreground: th.accent.foreground, bold: true)
+        v.text_untrusted(a.place, width: .Fill, height: .fixed(1), foreground: th.text.foreground, cut: .Middle)
+        if a.read_only { v.text("READ-ONLY", foreground: th.ok.foreground, bold: true) }
+        match a.tx {
+            .None => {},
+            .Open => v.text("IN TRANSACTION", foreground: th.warn.foreground, bold: true),
+            .Broken => v.text("TRANSACTION FAILED, RUN ROLLBACK", foreground: th.danger.foreground, bold: true),
+        }
+        // Without the distribution's own build name.
+        if !a.version.is_empty() && wide { v.text_untrusted("PostgreSQL ${a.version.split(" ")[0]}", height: .fixed(1), foreground: th.quiet.foreground) }
+    }
+}
+
+priv fn kind_mark(kind: str) -> str {
+    if kind == "v" { "view" } else if kind == "m" { "mat" } else if kind == "f" { "ext" } else if kind == "p" { "part" } else { "" }
+}
+
+priv fn draw_side(a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let on_pane = a.pane is .Tables
+    v.col_keyed("side", width: .fixed(SIDE_WIDTH), height: .Fill, border: .Rounded, border_color: if on_pane { th.border_focus } else { th.border }, clip: true) { mut v =>
+        if a.filtering || !a.filter.is_empty() {
+            v.text_untrusted("/${a.filter}${if a.filtering { "▏" } else { "" }}", width: .Fill, height: .fixed(1), foreground: th.accent.foreground, cut: .Left)
+        } else {
+            v.text("Tables", width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+        }
+        if a.side.is_empty() {
+            v.text(if a.relations.is_empty() { "No tables" } else { "No match" }, foreground: th.quiet.foreground, height: .fixed(1))
+        }
+        let (first, end) = a.side_table.visible_bounds(a.side.len(), a.side_rows)
+        for i in first..end {
+            let on = i == a.side_table.selected
+            v.indexed(i) { v =>
+                v.row_keyed("t", width: .Fill, height: .fixed(1), gap: 1, background: if on && on_pane { th.selected } else { tui.Color {} }) { v =>
+                    match a.side[i] {
+                        .Schema(r) => {
+                            let schema = a.relations[r].schema
+                            let arrow = if a.folded.contains(schema) && a.filter.is_empty() { "▸" } else { "▾" }
+                            v.text_untrusted("$arrow $schema", width: .Fill, height: .fixed(1), foreground: th.quiet.foreground, bold: true)
+                        },
+                        .Table(r) => {
+                            v.text_untrusted("  ${a.relations[r].name}", width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on)
+                            v.text(kind_mark(a.relations[r].kind), height: .fixed(1), foreground: th.faint.foreground)
+                        },
+                    }
+                }
+                v.on_click(.PickSide(i))
+            }
+        }
+    }
+}
+
+priv fn draw_editor(mut a: App, width: u16, height: u16, mut v: tui.View<Msg>) {
+    let on = a.pane is .Editor
+    let inner = if width > 4 { width - 4 } else { 1 }
+    a.editor.sync_scroll_with(inner, if height > 2 { height - 2 } else { 1 }, v.width_method)
+    // Only the active pane may hold the toolkit's focus, which is what shows the caret.
+    tui.text_input_themed(mut v, "editor", mut a.editor, "SELECT …   (F5 or Ctrl-R runs it)", tui.TextInputOptions {
+        width: .Fill, height: .fixed(height), border: .Rounded, padding: .x(PAD), disabled: !on,
+    })
+    if !a.editor.is_empty() { highlight(a.editor.text(), mut v) }
+    v.on_click(.PickEditor)
+}
+
+/// The columns to draw in `room` cells, each with its width. The last one may be cut short.
+priv fn shown_columns(mut g: Grid, room: u64) -> Vec<(u64, u16)> {
+    let out: Vec<(u64, u16)> = []
+    if g.columns.is_empty() { return out }
+    if g.column < g.left { g.left = g.column }
+    // Scroll right until the selected column fits.
+    while g.left < g.column {
+        let need: u64 = 0
+        for c in g.left..g.column + 1 { need += g.widths[c].to_u64() + 2 }
+        if need <= room + 2 { break }
+        g.left += 1
+    }
+    let used: u64 = 0
+    for c in g.left..g.columns.len() {
+        // A sliver of a column says nothing.
+        if used + 3 > room && c > g.left { break }
+        let width = std.num.min(g.widths[c].to_u64(), std.num.max<u64>(room - std.num.min(used, room), 1))
+        out.push((c, width.to_u16()))
+        used += width + 2
+    }
+    out
+}
+
+priv fn draw_grid(mut a: App, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let on_pane = a.pane is .Results
+    let shown = shown_columns(mut a.grid, room)
+    let g = a.grid
+    v.row(width: .Fill, height: .fixed(1), gap: 2, background: th.raised, clip: true) { v =>
+        for (c, cells) in shown {
+            let picked = on_pane && c == g.column
+            v.text_untrusted(one_line(g.columns[c].name), width: .fixed(cells), height: .fixed(1), align: if g.columns[c].numeric { .End } else { .Start }, foreground: if picked { th.accent.foreground } else { th.title.foreground }, bold: true, underline: picked)
+        }
+    }
+    let (first, end) = g.table.visible_bounds(g.rows.len(), a.grid_rows)
+    for r in first..end {
+        let on = on_pane && r == g.table.selected
+        v.indexed(r) { v =>
+            v.row_keyed("r", width: .Fill, height: .fixed(1), gap: 2, clip: true, background: if on { th.selected } else { tui.Color {} }) { v =>
+                for (c, cells) in shown {
+                    let width: tui.Sizing = .fixed(cells)
+                    let align: tui.TextAlign = if g.columns[c].numeric { .End } else { .Start }
+                    match g.rows[r][c] {
+                        .Some(text) => v.text_untrusted(one_line(text), width: width, height: .fixed(1), align: align, foreground: th.text.foreground),
+                        .None => v.text("NULL", width: width, height: .fixed(1), align: align, foreground: th.faint.foreground, italic: true),
+                    }
+                }
+            }
+            v.on_click(.PickRow(r))
+        }
+    }
+}
+
+/// `text` cut into lines at most `width` cells wide.
+pub fn wrap(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let part: str = ""
+        let used: u64 = 0
+        for c in line.chars() {
+            let w = if c == '\t' { 1 } else { ui.tokens.scalar_width(c) }
+            if used + w > width && !part.is_empty() {
+                out.push(std.mem.replace(mut part, ""))
+                used = 0
+            }
+            std.text.push_scalar(mut part, if c == '\t' { ' ' } else { c })
+            used += w
+        }
+        out.push(part)
+    }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+priv fn draw_record(mut a: App, room: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let g = a.grid
+    let label: u64 = 4
+    for c in g.columns { label = std.num.max(label, std.num.min(ui.tokens.str_width_with(one_line(c.name), .Unicode), 24)) }
+    let space = if room > label + 3 { room - label - 2 } else { 1 }
+    let lines: u64 = 0
+    let top = a.record_top
+    let rows = a.grid_rows + 1
+    let r = g.table.selected
+    for c in 0..g.columns.len() {
+        let value = g.rows[r][c]
+        let parts: Vec<str> = match value { .Some(text) => wrap(text, space), .None => ["NULL"] }
+        for p in 0..parts.len() {
+            if lines >= top && lines < top + rows {
+                v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
+                    v.text_untrusted(if p == 0 { one_line(g.columns[c].name) } else { "" }, width: .fixed(label.to_u16()), height: .fixed(1), foreground: th.accent.foreground)
+                    v.text_untrusted(parts[p], width: .Fill, height: .fixed(1), foreground: if value is .None { th.faint.foreground } else { th.text.foreground }, italic: value is .None)
+                }
+            }
+            lines += 1
+        }
+    }
+    a.record_lines = lines
+}
+
+priv fn draw_results(mut a: App, width: u16, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let on = a.pane is .Results
+    let room = if width > 4 { (width - 4).to_u64() } else { 1 }
+    v.col_keyed("results", width: .Fill, height: .Fill, border: .Rounded, border_color: if on { th.border_focus } else { th.border }, padding: .x(PAD), clip: true) { mut v =>
+        let n = a.grid.rows.len()
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text_untrusted(if a.grid.title.is_empty() { "Results" } else { a.grid.title.clone() }, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+            if !a.grid.columns.is_empty() {
+                let at = if n == 0 { 0 } else { a.grid.table.selected + 1 }
+                v.text("row $at/$n${if a.grid.more { "+" } else { "" }} · column ${a.grid.column + 1}/${a.grid.columns.len()}", height: .fixed(1), foreground: th.quiet.foreground)
+            }
+        }
+        if a.grid.columns.is_empty() {
+            v.text("Results appear here.", height: .fixed(1), foreground: th.quiet.foreground)
+        } else if a.record && a.grid.table.selected < n {
+            draw_record(mut a, room, mut v)
+        } else {
+            draw_grid(mut a, room, mut v)
+        }
+    }
+}
+
+priv fn draw_status(a: App, lines: u16, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(lines), padding: .x(PAD), background: th.raised) { v =>
+        if a.busy && !a.failed {
+            let passed = if a.now_ns > a.started_ns && a.started_ns > 0 { a.now_ns - a.started_ns } else { 0 }
+            let what = if a.cancelling { "Cancelling…" } else if a.pid == 0 { "Connecting…" } else { "Running… ${duration(passed)} (Ctrl-C cancels)" }
+            v.text(what, width: .Fill, height: .fixed(1), foreground: th.warn.foreground)
+        } else {
+            v.col(width: .Fill, height: .fixed(lines), clip: true) { v =>
+                for line in a.note.lines() {
+                    v.text_untrusted(line, width: .Fill, height: .fixed(1), foreground: if a.failed { th.danger.foreground } else { th.ok.foreground })
+                }
+            }
+        }
+    }
+}
+
+priv fn hints(a: App) -> Vec<tui.kit.KeyHint> {
+    if a.filtering {
+        return [tui.kit.KeyHint { key: "enter", label: "keep" }, tui.kit.KeyHint { key: "esc", label: "clear" }]
+    }
+    match a.pane {
+        .Tables => [
+            tui.kit.KeyHint { key: "enter", label: "rows" }, tui.kit.KeyHint { key: "d", label: "columns" },
+            tui.kit.KeyHint { key: "/", label: "filter" }, tui.kit.KeyHint { key: "r", label: "reload" },
+            tui.kit.KeyHint { key: "tab", label: "next pane" }, tui.kit.KeyHint { key: "q", label: "quit" },
+        ],
+        .Editor => [
+            tui.kit.KeyHint { key: "F5/^R", label: "run" }, tui.kit.KeyHint { key: "^C", label: "cancel" },
+            tui.kit.KeyHint { key: "^Z", label: "undo" }, tui.kit.KeyHint { key: "tab", label: "next pane" },
+            tui.kit.KeyHint { key: "^Q", label: "quit" },
+        ],
+        .Results => if a.record { [
+            tui.kit.KeyHint { key: "↑↓", label: "scroll" }, tui.kit.KeyHint { key: "←→", label: "other rows" },
+            tui.kit.KeyHint { key: "esc", label: "back" }, tui.kit.KeyHint { key: "q", label: "quit" },
+        ] } else { [
+            tui.kit.KeyHint { key: "↑↓←→", label: "move" }, tui.kit.KeyHint { key: "enter", label: "whole row" },
+            tui.kit.KeyHint { key: "tab", label: "next pane" }, tui.kit.KeyHint { key: "q", label: "quit" },
+        ] },
+    }
+}
+
+/// As many hints as fit in `room` cells, always keeping the last, which is how to leave.
+priv fn fitting(move all: Vec<tui.kit.KeyHint>, room: u64) -> Vec<tui.kit.KeyHint> {
+    while all.len() > 1 {
+        let need: u64 = 2
+        for h in all { need += ui.tokens.str_width_with(h.key, .Unicode) + ui.tokens.str_width_with(h.label, .Unicode) + 3 }
+        if need <= room { break }
+        let _ = try all.remove(all.len() - 2)
+    }
+    all
+}
+
+pub fn draw(mut a: App, mut v: tui.View<Msg>) {
+    a.now_ns = v.now()
+    let cols = v.width()
+    let rows = v.height().to_u64()
+    // An error may need a few lines for its detail and hint.
+    let status = if a.failed { std.num.clamp(a.note.lines().len(), 1, 4) } else { 1 }
+    let body = if rows > status + 2 { rows - status - 2 } else { 1 }
+    let editor = std.num.min(std.num.clamp(body / 3, 3, 12), body)
+    // On a narrow screen the table list shows only while it is in use.
+    let with_side = cols >= 80 || a.pane is .Tables
+    let width = if !with_side { cols } else if cols > SIDE_WIDTH { cols - SIDE_WIDTH } else { 1 }
+    a.side_rows = if body > 4 { body - 3 } else { 1 }
+    // Borders, the title and the column names.
+    a.grid_rows = if body > editor + 5 { body - editor - 4 } else { 1 }
+    a.side_table.clamp(a.side.len(), a.side_rows)
+    a.grid.table.clamp(a.grid.rows.len(), a.grid_rows)
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        draw_header(a, cols >= 70, mut v)
+        v.row(width: .Fill, height: .Fill) { mut v =>
+            if with_side { draw_side(a, mut v) }
+            v.col(width: .Fill, height: .Fill) { mut v =>
+                draw_editor(mut a, width, editor.to_u16(), mut v)
+                draw_results(mut a, width, mut v)
+            }
+        }
+        draw_status(a, status.to_u16(), mut v)
+        tui.kit.key_hints(mut v, "hints", fitting(hints(a), cols.to_u64()))
+    }
+}

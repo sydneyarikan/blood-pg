@@ -1,0 +1,168 @@
+namespace blood_pg
+
+priv fn sample() -> App {
+    let a = App { place: "me@host:5432/shop" }
+    let _ = update(mut a, .Connected { pid: 7, version: "18.0" })
+    let _ = update(mut a, .Tables([
+        Relation { schema: "public", name: "customers", kind: "r" },
+        Relation { schema: "public", name: "orders", kind: "r" },
+        Relation { schema: "sales", name: "big", kind: "v" },
+    ]))
+    let _ = update(mut a, .Idle(.None))
+    a
+}
+
+priv fn people(count: u64, more: bool) -> Msg {
+    let rows: Vec<Vec<Option<str>>> = []
+    for i in 0..count { rows.push([.Some("$i"), if i == 1 { .None } else { .Some("name $i\nsecond line") }]) }
+    .Result(ResultSet { title: "public.customers", columns: [Column { name: "id", numeric: true }, Column { name: "name", numeric: false }], rows, more, tag: "SELECT", took_ns: 12_000_000 })
+}
+
+priv fn press(mut a: App, code: u32, mods: u8 = 0) -> tui.Action {
+    on_event(mut a, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, [])
+}
+
+priv fn write(mut a: App, text: str) { for c in text.chars() { let _ = press(mut a, c) } }
+
+priv fn screen(mut a: App, cols: u16, rows: u16) -> tui.TestApp<Msg> {
+    let t = tui.TestApp.new<Msg>(cols, rows)
+    t.draw { mut v => draw(mut a, mut v) }
+    t
+}
+
+priv fn asked(a: App) -> str {
+    if a.jobs.is_empty() { return "" }
+    match a.jobs[a.jobs.len() - 1] { .Run { sql, .. } => sql.clone(), .More => "more", .Tables => "tables" }
+}
+
+test "the screen shows the place, tables and results" {
+    let a = sample()
+    let _ = update(mut a, people(3, false))
+    let t = screen(mut a, 100, 30)
+    assert t.row(0).contains("me@host:5432/shop") && t.row(0).contains("PostgreSQL 18.0")
+    assert t.contains("public") && t.contains("orders") && t.contains("big")
+    assert t.contains("name 0⏎second line") && t.contains("NULL")
+    assert t.contains("3 rows · 12 ms")
+    assert t.contains("row 1/3")
+}
+
+test "layout stays sound at awkward sizes" {
+    for size in [(200u16, 60u16), (80, 24), (79, 24), (40, 10), (20, 5), (3, 3), (1, 1)] {
+        for pane in [Pane.Tables, Pane.Editor, Pane.Results] {
+            let a = sample()
+            a.pane = pane
+            let _ = update(mut a, people(30, true))
+            let _ = screen(mut a, size.0, size.1)
+            a.record = true
+            let t = screen(mut a, size.0, size.1)
+            assert t.rt.grid.cols == size.0.to_u64()
+        }
+    }
+}
+
+test "typing goes to the editor, and F5 runs it" {
+    let a = sample()
+    write(mut a, "select 1")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    write(mut a, "q")
+    assert a.editor.text() == "select 1\nq"
+    let _ = press(mut a, terminal.KEY_F1 + 4)
+    assert asked(a) == "select 1\nq" && a.busy
+    // A second one has to wait.
+    let _ = press(mut a, terminal.KEY_F1 + 4)
+    assert a.jobs.len() == 1 && a.failed
+}
+
+test "Enter on a table reads it, and on a schema folds it" {
+    let a = sample()
+    a.pane = .Tables
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.side.len() == 3
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.side.len() == 5
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked(a) == "SELECT * FROM \"public\".\"customers\""
+}
+
+test "the filter narrows the tables" {
+    let a = sample()
+    a.pane = .Tables
+    let _ = press(mut a, '/')
+    write(mut a, "big")
+    assert a.side.len() == 2
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked(a) == "SELECT * FROM \"sales\".\"big\""
+}
+
+test "reaching the end reads the next page once" {
+    let a = sample()
+    a.pane = .Results
+    let _ = update(mut a, people(50, true))
+    let _ = screen(mut a, 100, 30)
+    let _ = press(mut a, terminal.KEY_END)
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.jobs.len() == 1 && asked(a) == "more"
+    let _ = update(mut a, .Page { rows: [[.Some("50"), .Some("a much longer name than before")]], more: false })
+    let _ = update(mut a, .Idle(.None))
+    assert a.grid.rows.len() == 51 && a.grid.widths[1] == 30
+    let _ = press(mut a, terminal.KEY_END)
+    assert a.jobs.len() == 1
+}
+
+test "Ctrl-C cancels a running query, and only that" {
+    let a = sample()
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    assert !a.cancel
+    write(mut a, "select 1")
+    let _ = press(mut a, 'r', terminal.MOD_CTRL)
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    assert a.cancel && a.cancelling
+    // The query ended, but the request is still on its way and could hit the next one.
+    let _ = update(mut a, .Idle(.None))
+    let _ = press(mut a, 'r', terminal.MOD_CTRL)
+    assert a.jobs.len() == 1
+    let _ = update(mut a, .CancelSent(.None))
+    let _ = press(mut a, 'r', terminal.MOD_CTRL)
+    assert a.jobs.len() == 2
+}
+
+test "quitting with an open transaction asks twice" {
+    let a = sample()
+    let _ = update(mut a, .Idle(.Open))
+    assert press(mut a, 'q', terminal.MOD_CTRL) is .Redraw
+    assert press(mut a, 'q', terminal.MOD_CTRL) is .Quit
+}
+
+test "a row on its own shows every line" {
+    let a = sample()
+    let _ = update(mut a, people(3, false))
+    a.pane = .Results
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let t = screen(mut a, 100, 30)
+    assert t.contains("name 0") && t.contains("second line") && !t.contains("⏎")
+}
+
+test "wrapping respects wide characters" {
+    assert wrap("abcde", 2) == ["ab", "cd", "e"]
+    assert wrap("世界", 3) == ["世", "界"]
+    assert wrap("", 5) == [""]
+}
+
+test "columns keep their gap when they do not all fit" {
+    let a = sample()
+    let columns: Vec<Column> = []
+    let row: Vec<Option<str>> = []
+    for i in 0..9 {
+        columns.push(Column { name: "column$i", numeric: false })
+        row.push(.Some("value-number-$i"))
+    }
+    let _ = update(mut a, .Result(ResultSet { title: "wide", columns, rows: [move row], more: false, tag: "", took_ns: 0 }))
+    a.pane = .Results
+    let t = screen(mut a, 100, 30)
+    assert t.contains("value-number-0  value-number-1  value-number-2")
+    for _i in 0..8u64 { let _ = press(mut a, terminal.KEY_RIGHT) }
+    let t = screen(mut a, 100, 30)
+    assert t.contains("value-number-7  value-number-8") && !t.contains("value-number-0")
+}

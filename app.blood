@@ -1,0 +1,404 @@
+/// What the screen remembers and how it reacts. Nothing here touches the network: work for the
+/// database is left in `jobs` and `cancel`, and `main` passes it on.
+namespace blood_pg
+
+@derive(Copy, Eq, Show)
+pub enum Pane { Tables, Editor, Results }
+
+/// One line of the table list.
+@derive(Copy)
+pub enum SideRow {
+    /// A schema's heading, named by its first table.
+    Schema(u64)
+    Table(u64)
+}
+
+pub struct Grid {
+    pub title: str = ""
+    pub columns: Vec<Column> = []
+    pub widths: Vec<u16> = []
+    pub rows: Vec<Vec<Option<str>>> = []
+    pub more: bool = false
+    pub table: tui.kit.TableState = tui.kit.TableState {}
+    /// The selected column, and the first one on screen.
+    pub column: u64 = 0
+    pub left: u64 = 0
+}
+
+pub struct App {
+    /// Where we are connected, without the password.
+    pub place: str
+    /// Whether this connection was opened read-only.
+    pub read_only: bool = false
+    pub version: str = ""
+    pub pid: u32 = 0
+    pub pane: Pane = .Editor
+    pub relations: Vec<Relation> = []
+    pub side: Vec<SideRow> = []
+    pub side_table: tui.kit.TableState = tui.kit.TableState {}
+    pub folded: Set<str> = Set.new()
+    pub filter: str = ""
+    pub filtering: bool = false
+    pub editor: tui.TextInputState = tui.TextInputState.multiline()
+    pub grid: Grid = Grid {}
+    /// Whether the selected row is shown on its own, one column per line.
+    pub record: bool = false
+    pub record_top: u64 = 0
+    pub record_lines: u64 = 0
+    /// Whether the database is working on a job, and since when.
+    pub busy: bool = true
+    pub started_ns: u64 = 0
+    pub cancelling: bool = false
+    pub tx: TxState = .None
+    pub note: str = "Connecting…"
+    pub failed: bool = false
+    /// The user was warned that quitting drops their open transaction.
+    pub warned: bool = false
+    /// Read the table list again once the current job is over.
+    pub stale: bool = false
+    pub fatal: Option<str> = .None
+    pub now_ns: u64 = 0
+    pub side_rows: u64 = 1
+    pub grid_rows: u64 = 1
+    pub jobs: Vec<Job> = []
+    pub cancel: bool = false
+}
+
+priv const WIDEST: u64 = 40
+
+pub fn say(mut a: App, note: str, failed: bool) {
+    a.note = note.clone()
+    a.failed = failed
+}
+
+/// A value on one line, short enough to draw quickly.
+pub fn one_line(value: str) -> str {
+    let end = value.floor_char_boundary(std.num.min(value.len(), 400))
+    let head = value[..end].clone()
+    head.replace("\r\n", "⏎").replace("\n", "⏎").replace("\t", " ")
+}
+
+pub fn duration(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms % 1000 / 100} s" }
+}
+
+priv fn column_widths(columns: Vec<Column>, rows: Vec<Vec<Option<str>>>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in 0..columns.len() {
+        let widest = std.num.max<u64>(ui.tokens.str_width_with(one_line(columns[c].name), .Unicode), 4)
+        for r in 0..rows.len() {
+            if c < rows[r].len() && rows[r][c] is .Some(text) {
+                widest = std.num.max(widest, ui.tokens.str_width_with(one_line(text), .Unicode))
+            }
+        }
+        out.push(std.num.min(widest, WIDEST).to_u16())
+    }
+    out
+}
+
+/// Rebuilds the table list from the filter and the folded schemas.
+pub fn refresh_side(mut a: App) {
+    let needle = a.filter.lower()
+    let side: Vec<SideRow> = []
+    let schema: Option<str> = .None
+    for i in 0..a.relations.len() {
+        let r = a.relations[i]
+        if !needle.is_empty() && !"${r.schema}.${r.name}".lower().contains(needle) { continue }
+        let same = match schema { .Some(s) => s == r.schema, .None => false }
+        if !same {
+            schema = .Some(r.schema.clone())
+            side.push(.Schema(i))
+        }
+        if !needle.is_empty() || !a.folded.contains(r.schema) { side.push(.Table(i)) }
+    }
+    a.side = move side
+    a.side_table.clamp(a.side.len(), a.side_rows)
+}
+
+priv fn start(mut a: App, move job: Job) {
+    a.busy = true
+    a.started_ns = a.now_ns
+    a.jobs.push(move job)
+}
+
+/// Starts a query, unless one is still running.
+priv fn run_query(mut a: App, sql: str, title: str) {
+    if a.busy || a.cancelling {
+        say(mut a, "A query is already running. Ctrl-C cancels it.", true)
+        return
+    }
+    say(mut a, "", false)
+    start(mut a, .Run { sql: sql.clone(), title: title.clone() })
+}
+
+/// Reads the next page when the selection gets close to the last row we have.
+priv fn read_ahead(mut a: App) {
+    if a.grid.more && !a.busy && !a.cancelling && a.grid.table.selected + a.grid_rows >= a.grid.rows.len() {
+        start(mut a, .More)
+    }
+}
+
+priv fn changes_tables(tag: str) -> bool { tag.contains("CREATE") || tag.contains("DROP") || tag.contains("ALTER") || tag.contains("ROLLBACK") || tag.contains("SELECT INTO") }
+
+pub fn update(mut a: App, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Connected { pid, version } => {
+            a.pid = pid
+            a.version = version
+            say(mut a, "Connected. Write a query and press F5 or Ctrl-R, or pick a table.", false)
+        },
+        .Tables(relations) => {
+            a.relations = move relations
+            refresh_side(mut a)
+        },
+        .Result(result) => {
+            let ResultSet { title, columns, rows, more, tag, took_ns } = move result
+            a.stale = changes_tables(tag)
+            if columns.is_empty() {
+                say(mut a, "${if tag.is_empty() { "Nothing to run" } else { tag }} · ${duration(took_ns)}", false)
+            } else {
+                let count = if more { "First ${rows.len()} rows, more below" } else if rows.len() == 1 { "1 row" } else { "${rows.len()} rows" }
+                say(mut a, "$count · ${duration(took_ns)}", false)
+                let widths = column_widths(columns, rows)
+                a.grid = Grid { title, columns, widths, rows, more }
+                a.record = false
+                a.record_top = 0
+            }
+        },
+        .Page { rows, more } => {
+            // Later rows may hold longer values than the ones the widths came from.
+            let widths = column_widths(a.grid.columns, rows)
+            for c in 0..widths.len() { a.grid.widths[c] = std.num.max(a.grid.widths[c], widths[c]) }
+            for row in move rows { a.grid.rows.push(move row) }
+            a.grid.more = more
+            say(mut a, if more { "${a.grid.rows.len()} rows so far, more below" } else { "${a.grid.rows.len()} rows, all read" }, false)
+        },
+        .Failed(why) => {
+            // The cursor is gone, so there is no next page either.
+            a.grid.more = false
+            say(mut a, why, true)
+        },
+        .Idle(tx) => {
+            a.busy = false
+            a.tx = tx
+            a.warned = false
+            // Listing would close the cursor's page or fail in a broken transaction, so wait.
+            if a.stale && !(tx is .Broken) {
+                a.stale = false
+                start(mut a, .Tables)
+            }
+        },
+        .CancelSent(problem) => {
+            a.cancelling = false
+            if problem is .Some(why) { say(mut a, "Cannot cancel: $why", true) }
+        },
+        .Fatal(why) => {
+            a.busy = false
+            a.fatal = .Some(why)
+            return .Quit
+        },
+        .PickSide(row) => {
+            let again = a.pane is .Tables && a.side_table.selected == row
+            a.pane = .Tables
+            a.side_table.select(row, a.side.len(), a.side_rows)
+            if again { open_side(mut a) }
+        },
+        .PickRow(row) => {
+            let again = a.pane is .Results && a.grid.table.selected == row
+            a.pane = .Results
+            a.grid.table.select(row, a.grid.rows.len(), a.grid_rows)
+            if again { a.record = true }
+        },
+        .PickEditor => a.pane = .Editor,
+    }
+    .Redraw
+}
+
+/// Shows the selected table's rows, or folds the selected schema.
+priv fn open_side(mut a: App) {
+    if a.side_table.selected >= a.side.len() { return }
+    match a.side[a.side_table.selected] {
+        .Table(i) => {
+            let sql = browse_sql(a.relations[i])
+            let title = "${a.relations[i].schema}.${a.relations[i].name}"
+            run_query(mut a, sql, title)
+        },
+        .Schema(i) => {
+            let name = a.relations[i].schema.clone()
+            if a.folded.contains(name) { let _ = a.folded.remove(name) } else { let _ = a.folded.insert(move name) }
+            refresh_side(mut a)
+        },
+    }
+}
+
+priv fn describe(mut a: App) {
+    if a.side_table.selected >= a.side.len() { return }
+    if a.side[a.side_table.selected] is .Table(i) {
+        let sql = describe_sql(a.relations[i])
+        let title = "columns of ${a.relations[i].schema}.${a.relations[i].name}"
+        run_query(mut a, sql, title)
+    }
+}
+
+priv fn quit(mut a: App) -> tui.Action {
+    if a.tx is .None || a.warned { return .Quit }
+    a.warned = true
+    say(mut a, "A transaction is open, and quitting rolls it back. Quit again to do so, or run COMMIT.", true)
+    .Redraw
+}
+
+priv fn hit(ev: terminal.Event, code: u32, mods: u8 = 0) -> bool { tui.matches_chord(tui.chord(code, mods), ev) }
+
+priv fn is_text(code: u32) -> bool {
+    (code >= 32 && code < 127) || (code >= 160 && code < 0xD800) || (code >= 0xF900 && code < 0x11_0000)
+}
+
+priv fn filter_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if code == terminal.KEY_ESCAPE {
+        a.filter = ""
+        a.filtering = false
+    } else if code == terminal.KEY_ENTER || code == terminal.KEY_DOWN {
+        a.filtering = false
+        // Past the heading, onto the first match.
+        a.side_table.select(1, a.side.len(), a.side_rows)
+        return .Redraw
+    } else if code == terminal.KEY_BACKSPACE {
+        let end = a.filter.len()
+        if end > 0 { a.filter = a.filter[..a.filter.floor_char_boundary(end - 1)].clone() }
+    } else if is_text(code) && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+        std.text.push_scalar(mut a.filter, code)
+    } else {
+        return .None
+    }
+    refresh_side(mut a)
+    .Redraw
+}
+
+priv fn side_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    if hit(ev, '/') {
+        a.filtering = true
+    } else if hit(ev, terminal.KEY_ESCAPE) && !a.filter.is_empty() {
+        a.filter = ""
+        refresh_side(mut a)
+    } else if hit(ev, terminal.KEY_ENTER) {
+        open_side(mut a)
+    } else if hit(ev, 'd') {
+        describe(mut a)
+    } else if hit(ev, 'r') {
+        if !a.busy { start(mut a, .Tables) }
+    } else if !a.side_table.handle_key(ev, a.side.len(), a.side_rows) {
+        return .None
+    }
+    .Redraw
+}
+
+priv fn grid_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    if hit(ev, terminal.KEY_ENTER) && !a.grid.rows.is_empty() {
+        a.record = true
+        a.record_top = 0
+    } else if hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') {
+        if a.grid.column > 0 { a.grid.column -= 1 }
+    } else if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') {
+        if a.grid.column + 1 < a.grid.columns.len() { a.grid.column += 1 }
+    } else if a.grid.table.handle_key(ev, a.grid.rows.len(), a.grid_rows) {
+        read_ahead(mut a)
+    } else {
+        return .None
+    }
+    .Redraw
+}
+
+priv fn record_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let last = if a.record_lines > a.grid_rows { a.record_lines - a.grid_rows } else { 0 }
+    if hit(ev, terminal.KEY_ESCAPE) || hit(ev, terminal.KEY_ENTER) {
+        a.record = false
+    } else if hit(ev, terminal.KEY_DOWN) || hit(ev, 'j') {
+        a.record_top = std.num.min(a.record_top + 1, last)
+    } else if hit(ev, terminal.KEY_UP) || hit(ev, 'k') {
+        if a.record_top > 0 { a.record_top -= 1 }
+    } else if hit(ev, terminal.KEY_PAGE_DOWN) {
+        a.record_top = std.num.min(a.record_top + a.grid_rows, last)
+    } else if hit(ev, terminal.KEY_PAGE_UP) {
+        a.record_top = if a.record_top > a.grid_rows { a.record_top - a.grid_rows } else { 0 }
+    } else if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') || hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') {
+        let step: i64 = if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') { 1 } else { -1 }
+        let _ = a.grid.table.move_by(step, a.grid.rows.len(), a.grid_rows)
+        a.record_top = 0
+        read_ahead(mut a)
+    } else {
+        return .None
+    }
+    .Redraw
+}
+
+priv fn editor_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if code == terminal.KEY_ENTER {
+        // The toolkit submits on Enter; SQL is written on several lines, so it starts a new one.
+        let _ = a.editor.insert("\n")
+    } else {
+        let _ = a.editor.handle_key(tui.KeyEvent { code, mods, kind })
+    }
+    .Redraw
+}
+
+priv fn wheel(mut a: App, step: i64) -> tui.Action {
+    if a.pane is .Tables {
+        let _ = a.side_table.move_by(step, a.side.len(), a.side_rows)
+    } else if a.record {
+        let last = if a.record_lines > a.grid_rows { a.record_lines - a.grid_rows } else { 0 }
+        a.record_top = std.num.clamp(a.record_top.to_i64() + step, 0, last.to_i64()).to_u64()
+    } else {
+        let _ = a.grid.table.move_by(step, a.grid.rows.len(), a.grid_rows)
+        read_ahead(mut a)
+    }
+    .Redraw
+}
+
+pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    match ev {
+        .Mouse { kind, .. } => {
+            return if kind == terminal.MOUSE_SCROLL_UP { wheel(mut a, -3) } else if kind == terminal.MOUSE_SCROLL_DOWN { wheel(mut a, 3) } else { .None }
+        },
+        .Paste { span } => {
+            if !(a.pane is .Editor) { return .None }
+            let from = span.off.to_u64()
+            let text = std.text.from_utf8_slice(raw[from..from + span.len.to_u64()]) ?? ""
+            let _ = a.editor.paste(text)
+            return .Redraw
+        },
+        _ => {},
+    }
+    if hit(ev, 'q', terminal.MOD_CTRL) { return quit(mut a) }
+    if hit(ev, 'c', terminal.MOD_CTRL) {
+        if a.busy && !a.cancelling {
+            a.cancel = true
+            a.cancelling = true
+            say(mut a, "Cancelling…", false)
+        } else if !a.busy {
+            say(mut a, "Nothing is running. Ctrl-Q quits.", false)
+        }
+        return .Redraw
+    }
+    if hit(ev, 'r', terminal.MOD_CTRL) || hit(ev, terminal.KEY_F1 + 4) {
+        let sql = a.editor.text()
+        if !sql.trim().is_empty() { run_query(mut a, sql, "query") }
+        return .Redraw
+    }
+    if a.filtering { return filter_key(mut a, ev) }
+    if hit(ev, terminal.KEY_TAB) {
+        a.pane = match a.pane { .Tables => .Editor, .Editor => .Results, .Results => .Tables }
+        return .Redraw
+    }
+    if hit(ev, terminal.KEY_TAB, terminal.MOD_SHIFT) {
+        a.pane = match a.pane { .Tables => .Results, .Editor => .Tables, .Results => .Editor }
+        return .Redraw
+    }
+    if a.pane is .Editor { return editor_key(mut a, ev) }
+    if hit(ev, 'q') { return quit(mut a) }
+    if a.pane is .Tables { side_key(mut a, ev) } else if a.record { record_key(mut a, ev) } else { grid_key(mut a, ev) }
+}

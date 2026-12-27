@@ -1,0 +1,35 @@
+namespace blood_pg
+
+test "single queries can be paged, without their semicolon" {
+    assert pageable("select 1;") == .Some("select 1")
+    assert pageable("  -- hi; there\n SELECT ';' ; -- bye") == .Some("  -- hi; there\n SELECT ';' ")
+    assert pageable("table customers") == .Some("table customers")
+    assert pageable(r#"select $$ a; b $$, $x$ ; $$ $x$"#) is .Some(_)
+    assert pageable("select e'it\\'s; ok'") is .Some(_)
+    assert pageable("select 'it''s; ok', \"a;b\" /* ; /* ; */ ; */") is .Some(_)
+    assert pageable("with a as (select 1) select * from a") is .Some(_)
+}
+
+test "everything else runs the ordinary way" {
+    for sql in ["", " ; ", "-- only a comment", "insert into t values (1)", "select 1; select 2", "select * into t2 from t",
+        "with d as (delete from t returning *) select * from d", "explain select 1", "(select 1)", "begin"] {
+        assert pageable(sql) is .None
+    }
+}
+
+test "unfinished quotes and comments never read past the end" {
+    for sql in ["select '", "select e'\\", "select \"", r#"select $a$"#, "select /*", r#"select $"#, r#"select $a"#, "select -", "select e'"] {
+        assert pageable(sql) is .Some(_)
+    }
+}
+
+test "names and strings are quoted" {
+    assert quoted("Odd \"Name") == "\"Odd \"\"Name\""
+    assert literal("it's") == "'it''s'"
+    assert literal("a\\b") == "E'a\\\\b'"
+}
+
+test "error positions count characters, not bytes" {
+    assert line_and_column("select 1", 1) == (1, 1)
+    assert line_and_column("select 'é',\n  x", 15) == (2, 3)
+}

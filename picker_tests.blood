@@ -1,0 +1,96 @@
+namespace blood_pg
+
+priv fn tap(mut p: Picker, code: u32, mods: u8 = 0) -> tui.Action {
+    picker_event(mut p, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, [])
+}
+
+priv fn fill(mut p: Picker, text: str) {
+    let _ = tap(mut p, 'u', terminal.MOD_CTRL)
+    for c in text.chars() { let _ = tap(mut p, c) }
+    let _ = tap(mut p, terminal.KEY_TAB)
+}
+
+priv fn shop() -> Saved { Saved { name: "shop", port: 5433, user: "me", database: "shop", env_file: "~/shop/.env", read_only: true } }
+
+priv fn shown(mut p: Picker, cols: u16, rows: u16) -> tui.TestApp<PickMsg> {
+    let t = tui.TestApp.new<PickMsg>(cols, rows)
+    t.draw { mut v => draw_picker(mut p, mut v) }
+    t
+}
+
+test "values are read from an .env file" {
+    let text = "# DB_PASSWORD=no\nDB_PASSWORD_OLD=x\nA=1\nexport DB_PASSWORD = \"p=a ss#1\" # note\nB='q'\nC=plain # note\nD=\n"
+    assert env_value(text, "DB_PASSWORD") == .Some("p=a ss#1")
+    assert env_value(text, "B") == .Some("q")
+    assert env_value(text, "C") == .Some("plain")
+    assert env_value(text, "D") == .Some("")
+    assert env_value(text, "E") is .None
+    assert env_value("X=\"", "X") == .Some("")
+}
+
+test "connections survive saving, and a damaged file is reported" {
+    provide { std.sys.MemFs } {
+        assert load_saved("/c/blood-pg/connections.json") == .Ok([])
+        assert store_saved("/c/blood-pg/connections.json", [shop()]) is .None
+        assert load_saved("/c/blood-pg/connections.json") == .Ok([shop()])
+        std.sys.write_text("/short.json", "{\"connections\":[{\"name\":\"a\",\"user\":\"u\",\"database\":\"d\"}]}")?
+        assert load_saved("/short.json") == .Ok([Saved { name: "a", user: "u", database: "d" }])
+        std.sys.write_text("/bad.json", "{ nope")?
+        assert load_saved("/bad.json").is_err()
+    }
+}
+
+test "the form adds a connection" {
+    let p = Picker { list: [] }
+    let _ = tap(mut p, 'a')
+    for text in ["shop", "127.0.0.1", "5433", "me", "shop", "", "~/shop/.env", "DB_PASSWORD", "prefer"] { fill(mut p, text) }
+    let _ = tap(mut p, ' ')
+    let _ = tap(mut p, terminal.KEY_ENTER)
+    assert p.changed && p.form is .None
+    assert p.list == [shop()]
+}
+
+test "the form says what is wrong and keeps what was typed" {
+    let p = Picker { list: [shop()] }
+    let _ = tap(mut p, 'a')
+    fill(mut p, "shop")
+    let _ = tap(mut p, terminal.KEY_ENTER)
+    assert p.failed && p.note.contains("already exists") && p.form is .Some(_) && p.list.len() == 1
+}
+
+test "a password is never drawn" {
+    let s = shop()
+    s.env_file = ""
+    s.password = "hunter2"
+    let p = Picker { list: [s] }
+    assert !shown(mut p, 100, 24).contains("hunter2")
+    let _ = tap(mut p, 'e')
+    let t = shown(mut p, 100, 24)
+    assert !t.contains("hunter2") && t.contains("•••••••")
+}
+
+test "removing asks first" {
+    let p = Picker { list: [shop()] }
+    let _ = tap(mut p, 'd')
+    let _ = tap(mut p, 'n')
+    assert p.list.len() == 1 && !p.changed
+    let _ = tap(mut p, 'd')
+    let _ = tap(mut p, 'y')
+    assert p.list.is_empty() && p.changed
+}
+
+test "Enter opens the selected connection" {
+    let p = Picker { list: [shop()] }
+    assert tap(mut p, terminal.KEY_ENTER) is .Quit
+    assert p.chosen == .Some(0)
+}
+
+test "the list and form fit awkward sizes" {
+    for size in [(100u16, 24u16), (40, 8), (3, 3), (1, 1)] {
+        let p = Picker { list: [shop()] }
+        let _ = shown(mut p, size.0, size.1)
+        let _ = tap(mut p, 'e')
+        let t = shown(mut p, size.0, size.1)
+        assert t.rt.grid.cols == size.0.to_u64()
+    }
+}

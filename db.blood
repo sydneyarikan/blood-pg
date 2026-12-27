@@ -1,0 +1,322 @@
+/// Talks to PostgreSQL. Everything here runs on background tasks, so a slow query never blocks
+/// the screen.
+namespace blood_pg
+
+/// Rows read at a time.
+pub const PAGE: u64 = 500
+
+pub enum Job {
+    /// Run what the user wrote, or a query made for them, and call the result `title`.
+    Run { sql: str, title: str }
+    /// Read the next page of the open result.
+    More
+    /// List the tables again.
+    Tables
+}
+
+pub struct Relation {
+    pub schema: str
+    pub name: str
+    /// PostgreSQL's `relkind`: `r` table, `v` view, `m` materialized view, `p` partitioned, `f` foreign.
+    pub kind: str
+}
+
+pub struct Column {
+    pub name: str
+    pub numeric: bool
+}
+
+pub struct ResultSet {
+    pub title: str
+    pub columns: Vec<Column>
+    pub rows: Vec<Vec<Option<str>>>
+    /// Whether the server has more rows waiting.
+    pub more: bool
+    /// What the server said it did, such as `INSERT 0 3`.
+    pub tag: str
+    pub took_ns: u64
+}
+
+/// Whether the user has a transaction open.
+@derive(Copy, Eq, Show)
+pub enum TxState { None, Open, Broken }
+
+pub enum Msg {
+    Connected { pid: u32, version: str }
+    Tables(Vec<Relation>)
+    Result(ResultSet)
+    Page { rows: Vec<Vec<Option<str>>>, more: bool }
+    /// A job ended without a result.
+    Failed(str)
+    /// The last job is over, and this is the state it left behind.
+    Idle(TxState)
+    /// The request to cancel was delivered, or why it was not.
+    CancelSent(Option<str>)
+    /// The first connection failed, so there is nothing to show.
+    Fatal(str)
+    PickSide(u64)
+    PickRow(u64)
+    PickEditor
+}
+
+/// A cursor left open because its result has more rows.
+@derive(Copy, Eq, Show)
+priv enum Cursor {
+    None
+    /// In a transaction started only for the cursor.
+    Own
+    /// In the user's own transaction, which must stay open.
+    Users
+}
+
+priv const TABLES_SQL: str = "SELECT n.nspname, c.relname, c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v','m','p','f') AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' ORDER BY n.nspname <> 'public', n.nspname, c.relname"
+
+/// The columns of a table, for `d` in the table list.
+pub fn describe_sql(r: Relation) -> str {
+    let name = literal("${quoted(r.schema)}.${quoted(r.name)}")
+    "SELECT a.attname AS column, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS nullable, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default, (SELECT string_agg(pg_catalog.pg_get_constraintdef(k.oid), '; ') FROM pg_catalog.pg_constraint k WHERE k.conrelid = a.attrelid AND a.attnum = ANY (k.conkey) AND k.contype <> 'n') AS constraints FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = $name::pg_catalog.regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+}
+
+pub fn browse_sql(r: Relation) -> str { "SELECT * FROM ${quoted(r.schema)}.${quoted(r.name)}" }
+
+/// Explains `e`. `sql` is what the user ran, which the server's position points into, `shift`
+/// characters late.
+pub fn explain(e: pg.Error, sql: str, shift: u64) -> str {
+    match e {
+        .Server(s) => {
+            let out = "${s.severity} ${s.code}: ${s.message}"
+            if s.position.to_u64() > shift {
+                let (line, column) = line_and_column(sql, s.position.to_u64() - shift)
+                out.push(" (line $line, column $column)")
+            }
+            if !s.detail.is_empty() { out.push("\n${s.detail}") }
+            if !s.hint.is_empty() { out.push("\nHint: ${s.hint}") }
+            out
+        },
+        .Config(why) | .Io(why) | .Protocol(why) | .Auth(why) | .Tls(why) | .Codec(why) | .Unsupported(why) => why.clone(),
+        .Closed => "the connection is closed",
+    }
+}
+
+priv fn cell(value: Option<Vec<u8>>) -> Option<str> {
+    match value {
+        .None => .None,
+        .Some(bytes) => .Some(std.text.from_utf8_slice(bytes) ?? pg.encode_bytea_hex(bytes)),
+    }
+}
+
+priv fn to_rows(raw: Vec<Vec<Option<Vec<u8>>>>) -> Vec<Vec<Option<str>>> {
+    let out: Vec<Vec<Option<str>>> = []
+    for row in raw {
+        let cells: Vec<Option<str>> = []
+        for value in row { cells.push(cell(value)) }
+        out.push(move cells)
+    }
+    out
+}
+
+priv fn is_numeric(oid: u32) -> bool {
+    oid == pg.INT2 || oid == pg.INT4 || oid == pg.INT8 || oid == pg.FLOAT4 || oid == pg.FLOAT8 || oid == pg.NUMERIC || oid == pg.OID
+}
+
+priv fn to_columns(fields: Vec<pg.FieldDesc>) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for f in fields { out.push(Column { name: f.name.clone(), numeric: is_numeric(f.type_oid) }) }
+    out
+}
+
+/// Ends the open cursor, if any. Committing keeps what the query itself did, such as `nextval`.
+priv fn close_cursor(mut c: pg.Conn, mut cursor: Cursor) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let was = cursor
+    cursor = .None
+    match was {
+        .None => {},
+        .Own => { let _ = c.simple_query("COMMIT")? },
+        .Users => if c.tx_status() is .InTx { let _ = c.simple_query("CLOSE blood_pg_cursor")? },
+    }
+}
+
+/// Reads one page. A short page means the end, and then the cursor is closed at once so that no
+/// transaction stays open for nothing.
+priv fn fetch(mut c: pg.Conn, mut cursor: Cursor) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let results = c.simple_query("FETCH $PAGE FROM blood_pg_cursor")?
+    let page = results.pop() ?? pg.QueryResult { fields: [], rows: [], rows_affected: 0, command_tag: "" }
+    if page.rows.len() < PAGE { close_cursor(mut c, mut cursor)? }
+    page
+}
+
+priv const DECLARE: str = "DECLARE blood_pg_cursor NO SCROLL CURSOR FOR "
+
+/// Runs `sql`: through a cursor when it is a single query, else as it is.
+priv fn run_sql(mut c: pg.Conn, mut cursor: Cursor, sql: str, title: str) -> ResultSet needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let start = std.perf.now_ns()
+    if !(c.tx_status() is .Failed) {
+        if pageable(sql) is .Some(query) {
+            if c.tx_status() is .Idle {
+                let _ = c.simple_query("BEGIN")?
+                cursor = .Own
+            } else {
+                cursor = .Users
+            }
+            let _ = c.simple_query("$DECLARE$query")?
+            let page = fetch(mut c, mut cursor)?
+            let n = page.rows.len()
+            return ResultSet {
+                title: title.clone(),
+                columns: to_columns(page.fields),
+                rows: to_rows(page.rows),
+                more: !(cursor is .None),
+                tag: "SELECT $n",
+                took_ns: std.perf.now_ns() - start,
+            }
+        }
+    }
+    let results = c.simple_query(sql)?
+    let count = results.len()
+    // Show the last result that has columns; the rest only say what they did.
+    let shown: Option<u64> = .None
+    let tags: Vec<str> = []
+    for i in 0..count {
+        if !results[i].fields.is_empty() { shown = .Some(i) }
+        if !results[i].command_tag.is_empty() { tags.push(results[i].command_tag.clone()) }
+    }
+    let took_ns = std.perf.now_ns() - start
+    let tag = std.text.join(tags, ", ")
+    match shown {
+        .Some(i) => ResultSet { title: title.clone(), columns: to_columns(results[i].fields), rows: to_rows(results[i].rows), more: false, tag, took_ns },
+        .None => ResultSet { title: title.clone(), columns: [], rows: [], more: false, tag, took_ns },
+    }
+}
+
+priv fn list_tables(mut c: pg.Conn) -> Vec<Relation> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let out: Vec<Relation> = []
+    for result in c.simple_query(TABLES_SQL)? {
+        for row in to_rows(result.rows) {
+            if row.len() == 3 {
+                out.push(Relation { schema: row[0].clone() ?? "", name: row[1].clone() ?? "", kind: row[2].clone() ?? "" })
+            }
+        }
+    }
+    out
+}
+
+/// Does one job and says how it went.
+priv fn do_job(mut c: pg.Conn, mut cursor: Cursor, job: Job) -> Msg needs { std.sys.Net, std.sys.Poll } {
+    match job {
+        .Run { sql, title } => try {
+            close_cursor(mut c, mut cursor)?
+            .Result(run_sql(mut c, mut cursor, sql, title)?)
+        } catch {
+            e => {
+                let shift = if cursor is .None { 0 } else { DECLARE.len() }
+                abandon(mut c, mut cursor)
+                Msg.Failed(explain(e, sql, shift))
+            }
+        },
+        .More => try {
+            if cursor is .None { return .Page { rows: [], more: false } }
+            let page = fetch(mut c, mut cursor)?
+            .Page { rows: to_rows(page.rows), more: !(cursor is .None) }
+        } catch {
+            e => {
+                abandon(mut c, mut cursor)
+                Msg.Failed(explain(e, "", std.u64.MAX))
+            }
+        },
+        .Tables => try {
+            .Tables(list_tables(mut c)?)
+        } catch { e => Msg.Failed(explain(e, "", std.u64.MAX)) },
+    }
+}
+
+/// After a failure: drops the transaction that was only there for the cursor.
+priv fn abandon(mut c: pg.Conn, mut cursor: Cursor) needs { std.sys.Net, std.sys.Poll } {
+    let own = cursor is .Own
+    cursor = .None
+    if own && !c.is_closed() { let _ = try c.simple_query("ROLLBACK") }
+}
+
+priv fn tx_state(c: pg.Conn, cursor: Cursor) -> TxState {
+    if cursor is .Own || c.is_closed() { return .None }
+    match c.tx_status() { .Idle => .None, .InTx => .Open, .Failed => .Broken }
+}
+
+/// Runs jobs, connecting first and again whenever the connection was lost, until `jobs` closes.
+pub fn serve(config: pg.Config, jobs: std.sync.Channel<Job>, news: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys }
+{
+    let first = true
+    // A job that came in while there was no connection.
+    let waiting: Option<Job> = .Some(.Tables)
+    while true {
+        let conn = pg.connect(config) catch {
+            e => {
+                let why = explain(e, "", std.u64.MAX)
+                if first {
+                    let _ = news.send(.Fatal(why))
+                    let _ = waker.wake()
+                    return
+                }
+                let _ = news.send(.Failed("Cannot reconnect: $why"))
+                let _ = news.send(.Idle(.None))
+                let _ = waker.wake()
+                waiting = (try jobs.recv()).ok()
+                if waiting is .None { return }
+                continue
+            }
+        }
+        first = false
+        let version = conn.server_param("server_version") ?? "?"
+        let _ = news.send(.Connected { pid: conn.backend_pid(), version })
+        let _ = waker.wake()
+        let cursor: Cursor = .None
+        let open = true
+        while !conn.is_closed() {
+            let next = std.mem.replace(mut waiting, .None)
+            if next is .None { next = (try jobs.recv()).ok() }
+            let .Some(job) = next else {
+                open = false
+                break
+            }
+            let outcome = do_job(mut conn, mut cursor, job)
+            if conn.is_closed() {
+                if outcome is .Failed(why) { outcome = .Failed("$why\nThe connection was lost. The next query opens a new one.") }
+            }
+            let _ = news.send(move outcome)
+            let _ = news.send(.Idle(tx_state(conn, cursor)))
+            let _ = waker.wake()
+        }
+        if !open {
+            // Leaving: commit the cursor's transaction, so the query's own effects are kept.
+            let _ = try close_cursor(mut conn, mut cursor)
+            conn.close()
+            return
+        }
+        conn.close()
+        // Reconnect only when there is something to do, so a stopped server is left alone.
+        waiting = (try jobs.recv()).ok()
+        if waiting is .None { return }
+    }
+}
+
+/// Asks the server to stop what connection `pid` is doing.
+pub fn cancel_backend(config: pg.Config, pid: u32) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    try {
+        let conn = pg.connect(config)?
+        defer conn.close()
+        let _ = conn.simple_query("SELECT pg_catalog.pg_cancel_backend($pid)")?
+        .None
+    } catch { e => Option.Some(explain(e, "", std.u64.MAX)) }
+}
+
+/// Delivers requests to cancel, over a connection of their own because the main one is busy.
+pub fn serve_cancels(config: pg.Config, asks: std.sync.Channel<u32>, news: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys }
+{
+    while (try asks.recv()).ok() is .Some(pid) {
+        if news.send(.CancelSent(cancel_backend(config, pid))).is_err() { return }
+        let _ = waker.wake()
+    }
+}
