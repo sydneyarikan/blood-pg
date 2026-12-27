@@ -1,0 +1,115 @@
+/// Tests for the history and the CSV export.
+namespace blood_pg
+
+priv fn line(row: Vec<Option<str>>) -> str {
+    let out = std.bytes.Bytes.new()
+    push_csv(mut out, row)
+    out.to_str() ?? "?"
+}
+
+test "CSV quotes only what needs it, and keeps NULL apart from empty" {
+    assert line([.Some("a"), .None, .Some(""), .Some("b c")]) == "a,,\"\",b c\n"
+    assert line([.Some("x,y"), .Some("say \"hi\""), .Some("two\nlines"), .Some(" pad")]) == "\"x,y\",\"say \"\"hi\"\"\",\"two\nlines\",\" pad\"\n"
+    assert line([.Some("世界")]) == "世界\n"
+}
+
+test "suggested file names have no awkward characters" {
+    assert csv_name("public.customers") == "public.customers.csv"
+    assert csv_name("sales.Odd \"/Name") == "sales.Odd---Name.csv"
+}
+
+test "history is kept per database, once each, without passwords" {
+    provide { std.sys.MemFs } {
+        let path = "/s/blood-pg/history.json"
+        for sql in ["select 1", "select 2", "select 1", "ALTER ROLE x PASSWORD 'secret'"] { assert store_history(path, "one", sql) is .None }
+        assert store_history(path, "two", "select 3") is .None
+        assert load_history(path, "one") == .Ok(["select 2", "select 1"])
+        assert load_history(path, "two") == .Ok(["select 3"])
+        assert !std.sys.Fs.read_text(path)?.contains("secret")
+    }
+}
+
+test "a damaged history is reported and left alone" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/h.json", "{ nope")?
+        assert store_history("/h.json", "one", "select 1") is .Some(_)
+        assert std.sys.Fs.read_text("/h.json")? == "{ nope"
+    }
+}
+
+test "only the latest thousand queries are kept" {
+    provide { std.sys.MemFs } {
+        let old: Vec<Past> = []
+        for i in 0..1000 { old.push(Past { place: "one", sql: "select $i" }) }
+        std.sys.write_text("/h.json", std.json.encode(HistoryFile { queries: old }))?
+        assert store_history("/h.json", "one", "new") is .None
+        let .Ok(list) = load_history("/h.json", "one") else { assert false; return }
+        assert list.len() == 1000 && list[0] == "select 1" && list[999] == "new"
+    }
+}
+
+test "Ctrl-P and Ctrl-N step through the history and back to the draft" {
+    let a = sample()
+    a.history = ["select 1", "select 2"]
+    write(mut a, "draft")
+    let _ = press(mut a, 'p', terminal.MOD_CTRL)
+    assert a.editor.text() == "select 2"
+    let _ = press(mut a, 'p', terminal.MOD_CTRL)
+    let _ = press(mut a, 'p', terminal.MOD_CTRL)
+    assert a.editor.text() == "select 1"
+    let _ = press(mut a, 'n', terminal.MOD_CTRL)
+    let _ = press(mut a, 'n', terminal.MOD_CTRL)
+    assert a.editor.text() == "draft"
+}
+
+test "running a query remembers it, but not while another runs" {
+    let a = sample()
+    write(mut a, "select 1")
+    let _ = press(mut a, terminal.KEY_F1 + 4)
+    write(mut a, "2")
+    let _ = press(mut a, terminal.KEY_F1 + 4)
+    assert a.history == ["select 1"] && a.unsaved == ["select 1"]
+}
+
+test "the history list searches and fills the editor" {
+    let a = sample()
+    a.history = ["select apples", "select pears", "select more apples"]
+    let _ = press(mut a, terminal.KEY_F1 + 1)
+    write(mut a, "APPLES")
+    let t = screen(mut a, 100, 30)
+    assert t.contains("2 of 3") && !t.contains("pears")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.editor.text() == "select apples" && !a.past_open
+}
+
+test "exporting asks for a name, and again before replacing a file" {
+    let a = sample()
+    let _ = update(mut a, people(3, true))
+    a.pane = .Results
+    let _ = press(mut a, 'x')
+    assert screen(mut a, 100, 30).contains("Export to CSV file: public.customers.csv")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.jobs.len() == 1 && a.exporting
+    let _ = update(mut a, .ExportExists)
+    let _ = update(mut a, .Idle(.None))
+    let _ = press(mut a, 'y')
+    assert a.jobs.len() == 2
+    if a.jobs[1] is .Export { replace, rows, .. } { assert replace && rows.len() == 3 } else { assert false }
+    let _ = update(mut a, .Exported { path: "/x.csv", rows: 900 })
+    let _ = update(mut a, .Idle(.None))
+    assert screen(mut a, 100, 30).contains("row 1/3 of 900")
+}
+
+test "the history and export prompt fit awkward sizes" {
+    for size in [(100u16, 30u16), (40, 10), (3, 3), (1, 1)] {
+        let a = sample()
+        a.history = ["select 1"]
+        a.past_open = true
+        let _ = screen(mut a, size.0, size.1)
+        a.past_open = false
+        a.export_name = .Some("file.csv")
+        let t = screen(mut a, size.0, size.1)
+        assert t.rt.grid.cols == size.0.to_u64()
+    }
+}

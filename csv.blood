@@ -1,0 +1,35 @@
+/// Writes results as CSV (RFC 4180), the way PostgreSQL's own `COPY ... CSV` does.
+namespace blood_pg
+
+priv fn needs_quotes(text: str) -> bool {
+    // An empty text is quoted, because an empty field without quotes means NULL.
+    if text.is_empty() || text.starts_with(" ") || text.ends_with(" ") { return true }
+    text.contains(",") || text.contains("\"") || text.contains("\n") || text.contains("\r")
+}
+
+/// Adds one line to `out`.
+pub fn push_csv(mut out: std.bytes.Bytes, row: Vec<Option<str>>) {
+    for i in 0..row.len() {
+        if i > 0 { out.push_str(",") }
+        if row[i] is .Some(text) {
+            if needs_quotes(text) {
+                out.push_str("\"")
+                out.push_str(text.replace("\"", "\"\""))
+                out.push_str("\"")
+            } else {
+                out.push_str(text)
+            }
+        }
+    }
+    out.push_str("\n")
+}
+
+/// A file name to suggest for the result called `title`.
+pub fn csv_name(title: str) -> str {
+    let out: str = ""
+    for c in title.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c >= 160
+        std.text.push_scalar(mut out, if plain { c } else { '-' })
+    }
+    "$out.csv"
+}

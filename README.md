@@ -19,21 +19,24 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 
 | Where | Keys |
 |---|---|
-| Anywhere | `Tab`/`Shift-Tab` next/previous pane, `Ctrl-C` cancel the query, `Ctrl-Q` quit |
+| Anywhere | `Tab`/`Shift-Tab` next/previous pane, `F2` search the history, `Ctrl-C` cancel the query, `Ctrl-Q` quit |
 | Tables | `Enter` show rows or fold a schema, `d` columns, `/` filter, `r` reload |
-| Editor | `F5` or `Ctrl-R` run everything in it, `Ctrl-Z` undo |
-| Results | arrows move, `Enter` the whole row, `Esc` back |
+| Editor | `F5` or `Ctrl-R` run everything in it, `Ctrl-P`/`Ctrl-N` older/newer query, `Ctrl-Z` undo |
+| Results | arrows move, `Enter` the whole row, `Esc` back, `x` export to CSV |
 
 ## How it works
 
 - `sql.blood` decides whether a text is a single query that can be paged.
 - `db.blood` runs jobs on a background task and sends the outcome to the screen.
 - `saved.blood` stores connections, and `picker.blood` is the list and its form.
+- `history.blood` keeps past queries, and `csv.blood` writes CSV.
 - `app.blood` holds the state and reacts to keys. It never touches the network, so tests need no server.
 - `view.blood` draws, and `main.blood` connects the parts.
 
 ## Good to know
 
+- An export covers the whole result, not only the rows on screen. It reads the rest straight into the file, so those rows cannot be scrolled to afterwards; run the query again for that. The file appears only once it is complete. `NULL` is an empty field and an empty text is `""`, as in PostgreSQL's own CSV.
+- The last 1000 queries are kept in `~/.local/state/blood-pg/history.json`, readable only by you, and each database shows its own. A query containing the word `password` is not saved to disk, but other sensitive values in queries are.
 - A single query is read 500 rows at a time through a cursor. While rows remain unread, its transaction stays open on the server, which holds locks on the tables it reads. Reaching the end or running something else closes it.
 - When several statements run together, only the last result with columns is shown.
 - Statements that cannot be paged, such as `EXPLAIN` or `INSERT ... RETURNING`, load their whole result.

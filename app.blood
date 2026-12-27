@@ -19,6 +19,8 @@ pub struct Grid {
     pub widths: Vec<u16> = []
     pub rows: Vec<Vec<Option<str>>> = []
     pub more: bool = false
+    /// All rows there were, once an export has read past the ones here.
+    pub total: Option<u64> = .None
     pub table: tui.kit.TableState = tui.kit.TableState {}
     /// The selected column, and the first one on screen.
     pub column: u64 = 0
@@ -57,6 +59,25 @@ pub struct App {
     /// Read the table list again once the current job is over.
     pub stale: bool = false
     pub fatal: Option<str> = .None
+    /// Queries run on this database, oldest first.
+    pub history: Vec<str> = []
+    /// Queries that `main` still has to save.
+    pub unsaved: Vec<str> = []
+    /// Why the history cannot be read or saved.
+    pub history_problem: str = ""
+    /// Which one Ctrl-P went back to, and what was in the editor before that.
+    pub recalled: Option<u64> = .None
+    pub draft: str = ""
+    /// The history list, which opens in place of the results.
+    pub past_open: bool = false
+    pub past_filter: str = ""
+    pub past_table: tui.kit.TableState = tui.kit.TableState {}
+    /// The file name being typed for an export, and the one last used.
+    pub export_name: Option<str> = .None
+    pub export_to: str = ""
+    /// Asking whether to replace the file that is already there.
+    pub export_replace: bool = false
+    pub exporting: bool = false
     pub now_ns: u64 = 0
     pub side_rows: u64 = 1
     pub grid_rows: u64 = 1
@@ -139,6 +160,139 @@ priv fn read_ahead(mut a: App) {
     }
 }
 
+/// Puts `sql` at the end of the history, once.
+priv fn remember(mut a: App, sql: str) {
+    a.history.retain { old => old != sql }
+    a.history.push(sql.clone())
+    a.unsaved.push(sql.clone())
+    a.recalled = .None
+}
+
+/// Replaces the editor's text in one step, which undo can take back.
+priv fn put_text(mut a: App, text: str) {
+    let end = a.editor.text().len()
+    let _ = a.editor.replace_range(0, end, text)
+}
+
+/// Steps to an older or newer query. The newest step is what was being written.
+priv fn recall(mut a: App, older: bool) {
+    let n = a.history.len()
+    let at = std.num.min(a.recalled ?? n, n)
+    if older {
+        if at == 0 { return }
+        if at == n { a.draft = a.editor.text() }
+        at -= 1
+    } else {
+        if at == n { return }
+        at += 1
+    }
+    a.recalled = if at == n { .None } else { .Some(at) }
+    let text = if at == n { a.draft.clone() } else { a.history[at].clone() }
+    put_text(mut a, text)
+}
+
+/// The history entries that match the filter, newest first.
+pub fn matching_past(a: App) -> Vec<u64> {
+    let needle = a.past_filter.lower()
+    let out: Vec<u64> = []
+    for back in 1..a.history.len() + 1 {
+        let i = a.history.len() - back
+        if needle.is_empty() || a.history[i].lower().contains(needle) { out.push(i) }
+    }
+    out
+}
+
+priv fn take_past(mut a: App, row: u64) {
+    let found = matching_past(a)
+    if row >= found.len() { return }
+    let text = a.history[found[row]].clone()
+    put_text(mut a, text)
+    a.recalled = .None
+    a.past_open = false
+    a.pane = .Editor
+}
+
+/// `text` after a key that edits one line, or `None` when the key does something else.
+priv fn edit_line(text: str, code: u32, mods: u8) -> Option<str> {
+    let out = text.clone()
+    if code == terminal.KEY_BACKSPACE {
+        if !out.is_empty() { out = out[..out.floor_char_boundary(out.len() - 1)].clone() }
+    } else if code == 'u' && (mods & terminal.MOD_CTRL) != 0 {
+        out = ""
+    } else if is_text(code) && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+        std.text.push_scalar(mut out, code)
+    } else {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn past_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let count = matching_past(a).len()
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_F1 + 1 {
+        a.past_open = false
+    } else if code == terminal.KEY_ENTER {
+        let row = a.past_table.selected
+        take_past(mut a, row)
+    } else if code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        let _ = a.past_table.handle_key(ev, count, a.grid_rows)
+    } else if edit_line(a.past_filter, code, mods) is .Some(text) {
+        a.past_filter = text.clone()
+        a.past_table = tui.kit.TableState {}
+    } else {
+        return .None
+    }
+    .Redraw
+}
+
+/// Asks for a file name, or says why there is nothing to export.
+priv fn ask_export(mut a: App) {
+    if a.busy || a.cancelling { say(mut a, "Wait for the running query, or cancel it with Ctrl-C.", true) }
+    else if a.grid.total is .Some(_) { say(mut a, "The unread rows are gone after an export. Run the query again to export it again.", true) }
+    else {
+        a.export_name = .Some(csv_name(a.grid.title))
+        a.export_replace = false
+    }
+}
+
+priv fn start_export(mut a: App, name: str) {
+    if a.busy || a.cancelling { return }
+    let columns: Vec<str> = []
+    for c in a.grid.columns { columns.push(c.name.clone()) }
+    let job = Job.Export { path: name.clone(), replace: a.export_replace, columns, rows: a.grid.rows.clone() }
+    a.export_to = name.clone()
+    a.export_name = .None
+    a.exporting = true
+    say(mut a, "", false)
+    start(mut a, move job)
+}
+
+priv fn export_key(mut a: App, name: str, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if a.export_replace {
+        if code == 'y' {
+            start_export(mut a, name)
+        } else if code == 'n' || code == terminal.KEY_ESCAPE {
+            // Back to the name, to choose another.
+            a.export_replace = false
+        } else {
+            return .None
+        }
+    } else if code == terminal.KEY_ESCAPE {
+        a.export_name = .None
+    } else if code == terminal.KEY_ENTER {
+        if !name.trim().is_empty() { start_export(mut a, name.trim()) }
+    } else if edit_line(name, code, mods) is .Some(text) {
+        a.export_name = .Some(text.clone())
+    } else {
+        return .None
+    }
+    .Redraw
+}
+
 priv fn changes_tables(tag: str) -> bool { tag.contains("CREATE") || tag.contains("DROP") || tag.contains("ALTER") || tag.contains("ROLLBACK") || tag.contains("SELECT INTO") }
 
 pub fn update(mut a: App, move msg: Msg) -> tui.Action {
@@ -174,6 +328,19 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
             a.grid.more = more
             say(mut a, if more { "${a.grid.rows.len()} rows so far, more below" } else { "${a.grid.rows.len()} rows, all read" }, false)
         },
+        .Exported { path, rows } => {
+            say(mut a, "Exported $rows ${if rows == 1 { "row" } else { "rows" }} to $path", false)
+            a.grid.more = false
+            if rows > a.grid.rows.len() { a.grid.total = .Some(rows) }
+        },
+        .ExportExists => {
+            a.export_name = .Some(a.export_to.clone())
+            a.export_replace = true
+        },
+        .ExportFailed { why, more } => {
+            a.grid.more = more
+            say(mut a, why, true)
+        },
         .Failed(why) => {
             // The cursor is gone, so there is no next page either.
             a.grid.more = false
@@ -181,6 +348,7 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
         },
         .Idle(tx) => {
             a.busy = false
+            a.exporting = false
             a.tx = tx
             a.warned = false
             // Listing would close the cursor's page or fail in a broken transaction, so wait.
@@ -211,6 +379,7 @@ pub fn update(mut a: App, move msg: Msg) -> tui.Action {
             if again { a.record = true }
         },
         .PickEditor => a.pane = .Editor,
+        .PickPast(row) => take_past(mut a, row),
     }
     .Redraw
 }
@@ -299,6 +468,8 @@ priv fn grid_key(mut a: App, ev: terminal.Event) -> tui.Action {
     if hit(ev, terminal.KEY_ENTER) && !a.grid.rows.is_empty() {
         a.record = true
         a.record_top = 0
+    } else if hit(ev, 'x') && !a.grid.columns.is_empty() {
+        ask_export(mut a)
     } else if hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') {
         if a.grid.column > 0 { a.grid.column -= 1 }
     } else if hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') {
@@ -337,7 +508,11 @@ priv fn record_key(mut a: App, ev: terminal.Event) -> tui.Action {
 priv fn editor_key(mut a: App, ev: terminal.Event) -> tui.Action {
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
-    if code == terminal.KEY_ENTER {
+    if hit(ev, 'p', terminal.MOD_CTRL) {
+        recall(mut a, true)
+    } else if hit(ev, 'n', terminal.MOD_CTRL) {
+        recall(mut a, false)
+    } else if code == terminal.KEY_ENTER {
         // The toolkit submits on Enter; SQL is written on several lines, so it starts a new one.
         let _ = a.editor.insert("\n")
     } else {
@@ -362,12 +537,17 @@ priv fn wheel(mut a: App, step: i64) -> tui.Action {
 pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
     match ev {
         .Mouse { kind, .. } => {
+            if a.past_open || a.export_name is .Some(_) { return .None }
             return if kind == terminal.MOUSE_SCROLL_UP { wheel(mut a, -3) } else if kind == terminal.MOUSE_SCROLL_DOWN { wheel(mut a, 3) } else { .None }
         },
         .Paste { span } => {
-            if !(a.pane is .Editor) { return .None }
             let from = span.off.to_u64()
             let text = std.text.from_utf8_slice(raw[from..from + span.len.to_u64()]) ?? ""
+            if a.export_name.clone() is .Some(name) {
+                if !a.export_replace { a.export_name = .Some("$name${terminal.sanitize(text.replace("\n", "").replace("\r", ""))}") }
+                return .Redraw
+            }
+            if !(a.pane is .Editor) || a.past_open { return .None }
             let _ = a.editor.paste(text)
             return .Redraw
         },
@@ -384,9 +564,21 @@ pub fn on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action {
         }
         return .Redraw
     }
+    if a.export_name.clone() is .Some(name) { return export_key(mut a, name, ev) }
+    if a.past_open { return past_key(mut a, ev) }
+    if hit(ev, terminal.KEY_F1 + 1) {
+        a.past_open = true
+        a.past_filter = ""
+        a.past_table = tui.kit.TableState {}
+        return .Redraw
+    }
     if hit(ev, 'r', terminal.MOD_CTRL) || hit(ev, terminal.KEY_F1 + 4) {
         let sql = a.editor.text()
-        if !sql.trim().is_empty() { run_query(mut a, sql, "query") }
+        if !sql.trim().is_empty() {
+            let free = !a.busy && !a.cancelling
+            run_query(mut a, sql, "query")
+            if free { remember(mut a, sql.trim()) }
+        }
         return .Redraw
     }
     if a.filtering { return filter_key(mut a, ev) }

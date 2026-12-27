@@ -25,11 +25,30 @@ pub fn read_config(url: str) -> pg.Config needs { std.sys.Env } fails { pg.Error
     config
 }
 
+/// `path` from the root, seen from the folder the program was started in.
+priv fn absolute(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let full = expand_home(path)
+    if full.starts_with("/") { full } else { std.path.join(std.path.resolve(".") ?? ".", full) }
+}
+
 /// Hands over what the last event asked for.
-priv fn pass_on(mut a: App, jobs: std.sync.Channel<Job>, cancels: std.sync.Channel<u32>) {
-    for job in std.mem.take(mut a.jobs) { let _ = jobs.send(job.clone()) }
+priv fn pass_on(mut a: App, address: str, jobs: std.sync.Channel<Job>, stop: std.sync.Atomic<bool>, cancels: std.sync.Channel<u32>) needs { std.sys.Fs, std.sys.Env } {
+    for sql in std.mem.take(mut a.unsaved) {
+        if history_path() is .Some(path) { a.history_problem = store_history(path, address, sql) ?? "" }
+    }
+    for job in move std.mem.take(mut a.jobs) {
+        stop.store(false, .Release)
+        match move job {
+            // Done here because reading the environment is not safe on a background task.
+            .Export { path, replace, columns, rows } => {
+                let _ = jobs.send(.Export { path: absolute(path), replace, columns: move columns, rows: move rows })
+            },
+            other => { let _ = jobs.send(move other) },
+        }
+    }
     if a.cancel {
         a.cancel = false
+        stop.store(true, .Release)
         let _ = cancels.send(a.pid)
     }
 }
@@ -54,21 +73,28 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool) -> Ended
     defer std.sync.Channel.release(cancels)
     let waker = wake.waker()
     let address = "${config.user}@${config.host}:${config.port}/${config.database}"
-    let app = App { place: if name.is_empty() { address } else { "$name · $address" }, read_only }
+    let app = App { place: if name.is_empty() { address.clone() } else { "$name · $address" }, read_only }
+    if history_path() is .Some(path) {
+        match load_history(path, address) {
+            .Ok(list) => app.history = list.clone(),
+            .Err(why) => app.history_problem = why.clone(),
+        }
+    }
+    let stop = std.sync.Atomic.new<bool>(false)
     let status = scope {
-        let worker = fork { serve(config, jobs, news, waker) }
+        let worker = fork { serve(config, jobs, stop, news, waker) }
         let canceller = fork { serve_cancels(config, cancels, news, waker) }
         let status = tui.run(
             mut rt, mut app, run, wake, news,
             { mut a, mut v => draw(mut a, mut v) },
             { mut a, move msg =>
                 let action = update(mut a, move msg)
-                pass_on(mut a, jobs, cancels)
+                pass_on(mut a, address, jobs, stop, cancels)
                 action
             },
             { mut a, ev, raw =>
                 let action = on_event(mut a, ev, raw)
-                pass_on(mut a, jobs, cancels)
+                pass_on(mut a, address, jobs, stop, cancels)
                 action
             },
         )
@@ -76,6 +102,7 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool) -> Ended
         std.sync.Channel.close(jobs)
         if app.busy && app.fatal is .None {
             // Hanging up would leave the query running on the server, so stop it there first.
+            stop.store(true, .Release)
             if app.pid != 0 { let _ = cancel_backend(config, app.pid) }
             std.tasks.Task.cancel(move worker)
         } else {

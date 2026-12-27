@@ -90,7 +90,7 @@ priv fn draw_side(a: App, mut v: tui.View<Msg>) {
 }
 
 priv fn draw_editor(mut a: App, width: u16, height: u16, mut v: tui.View<Msg>) {
-    let on = a.pane is .Editor
+    let on = a.pane is .Editor && !a.past_open && a.export_name is .None
     let inner = if width > 4 { width - 4 } else { 1 }
     a.editor.sync_scroll_with(inner, if height > 2 { height - 2 } else { 1 }, v.width_method)
     // Only the active pane may hold the toolkit's focus, which is what shows the caret.
@@ -201,6 +201,34 @@ priv fn draw_record(mut a: App, room: u64, mut v: tui.View<Msg>) {
     a.record_lines = lines
 }
 
+priv fn draw_past(mut a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let found = matching_past(a)
+    a.past_table.clamp(found.len(), a.grid_rows)
+    v.col_keyed("past", width: .Fill, height: .Fill, border: .Rounded, border_color: th.border_focus, padding: .x(PAD), clip: true) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("History", height: .fixed(1), foreground: th.title.foreground, bold: true)
+            v.text_untrusted("/${a.past_filter}▏", width: .Fill, height: .fixed(1), foreground: th.accent.foreground, cut: .Left)
+            v.text("${found.len()} of ${a.history.len()}", height: .fixed(1), foreground: th.quiet.foreground)
+        }
+        if !a.history_problem.is_empty() {
+            v.text_untrusted("Not saved: ${a.history_problem}", width: .Fill, height: .fixed(1), foreground: th.danger.foreground)
+        } else if found.is_empty() {
+            v.text(if a.history.is_empty() { "Queries you run appear here." } else { "No match" }, height: .fixed(1), foreground: th.quiet.foreground)
+        }
+        let (first, end) = a.past_table.visible_bounds(found.len(), a.grid_rows)
+        for i in first..end {
+            let on = i == a.past_table.selected
+            v.indexed(i) { v =>
+                v.row_keyed("p", width: .Fill, height: .fixed(1), background: if on { th.selected } else { tui.Color {} }) { v =>
+                    v.text_untrusted(one_line(a.history[found[i]]), width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                }
+                v.on_click(.PickPast(i))
+            }
+        }
+    }
+}
+
 priv fn draw_results(mut a: App, width: u16, mut v: tui.View<Msg>) {
     let th = v.theme()
     let on = a.pane is .Results
@@ -211,7 +239,7 @@ priv fn draw_results(mut a: App, width: u16, mut v: tui.View<Msg>) {
             v.text_untrusted(if a.grid.title.is_empty() { "Results" } else { a.grid.title.clone() }, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
             if !a.grid.columns.is_empty() {
                 let at = if n == 0 { 0 } else { a.grid.table.selected + 1 }
-                v.text("row $at/$n${if a.grid.more { "+" } else { "" }} · column ${a.grid.column + 1}/${a.grid.columns.len()}", height: .fixed(1), foreground: th.quiet.foreground)
+                v.text("row $at/$n${if a.grid.total is .Some(all) { " of $all" } else if a.grid.more { "+" } else { "" }} · column ${a.grid.column + 1}/${a.grid.columns.len()}", height: .fixed(1), foreground: th.quiet.foreground)
             }
         }
         if a.grid.columns.is_empty() {
@@ -227,9 +255,16 @@ priv fn draw_results(mut a: App, width: u16, mut v: tui.View<Msg>) {
 priv fn draw_status(a: App, lines: u16, mut v: tui.View<Msg>) {
     let th = v.theme()
     v.row(width: .Fill, height: .fixed(lines), padding: .x(PAD), background: th.raised) { v =>
-        if a.busy && !a.failed {
+        if a.export_name is .Some(name) {
+            if a.export_replace {
+                v.text_untrusted("$name already exists. Replace it? (y/n)", width: .Fill, height: .fixed(1), cut: .Left, foreground: th.warn.foreground)
+            } else {
+                v.text("Export to CSV file: ", height: .fixed(1), foreground: th.accent.foreground, bold: true)
+                v.text_untrusted("$name▏", width: .Fill, height: .fixed(1), cut: .Left, foreground: th.text.foreground)
+            }
+        } else if a.busy && !a.failed {
             let passed = if a.now_ns > a.started_ns && a.started_ns > 0 { a.now_ns - a.started_ns } else { 0 }
-            let what = if a.cancelling { "Cancelling…" } else if a.pid == 0 { "Connecting…" } else { "Running… ${duration(passed)} (Ctrl-C cancels)" }
+            let what = if a.cancelling { "Cancelling…" } else if a.pid == 0 { "Connecting…" } else { "${if a.exporting { "Exporting…" } else { "Running…" }} ${duration(passed)} (Ctrl-C cancels)" }
             v.text(what, width: .Fill, height: .fixed(1), foreground: th.warn.foreground)
         } else {
             v.col(width: .Fill, height: .fixed(lines), clip: true) { v =>
@@ -245,6 +280,13 @@ priv fn hints(a: App) -> Vec<tui.kit.KeyHint> {
     if a.filtering {
         return [tui.kit.KeyHint { key: "enter", label: "keep" }, tui.kit.KeyHint { key: "esc", label: "clear" }]
     }
+    if a.export_name is .Some(_) {
+        return if a.export_replace { [tui.kit.KeyHint { key: "y", label: "replace" }, tui.kit.KeyHint { key: "n", label: "other name" }] }
+            else { [tui.kit.KeyHint { key: "enter", label: "export" }, tui.kit.KeyHint { key: "esc", label: "back" }] }
+    }
+    if a.past_open {
+        return [tui.kit.KeyHint { key: "type", label: "to search" }, tui.kit.KeyHint { key: "↑↓", label: "move" }, tui.kit.KeyHint { key: "enter", label: "use" }, tui.kit.KeyHint { key: "esc", label: "back" }]
+    }
     match a.pane {
         .Tables => [
             tui.kit.KeyHint { key: "enter", label: "rows" }, tui.kit.KeyHint { key: "d", label: "columns" },
@@ -253,14 +295,14 @@ priv fn hints(a: App) -> Vec<tui.kit.KeyHint> {
         ],
         .Editor => [
             tui.kit.KeyHint { key: "F5/^R", label: "run" }, tui.kit.KeyHint { key: "^C", label: "cancel" },
-            tui.kit.KeyHint { key: "^Z", label: "undo" }, tui.kit.KeyHint { key: "tab", label: "next pane" },
+            tui.kit.KeyHint { key: "F2", label: "history" }, tui.kit.KeyHint { key: "^P/^N", label: "older/newer" }, tui.kit.KeyHint { key: "^Z", label: "undo" }, tui.kit.KeyHint { key: "tab", label: "next pane" },
             tui.kit.KeyHint { key: "^Q", label: "quit" },
         ],
         .Results => if a.record { [
             tui.kit.KeyHint { key: "↑↓", label: "scroll" }, tui.kit.KeyHint { key: "←→", label: "other rows" },
             tui.kit.KeyHint { key: "esc", label: "back" }, tui.kit.KeyHint { key: "q", label: "quit" },
         ] } else { [
-            tui.kit.KeyHint { key: "↑↓←→", label: "move" }, tui.kit.KeyHint { key: "enter", label: "whole row" },
+            tui.kit.KeyHint { key: "↑↓←→", label: "move" }, tui.kit.KeyHint { key: "enter", label: "whole row" }, tui.kit.KeyHint { key: "x", label: "export CSV" }, tui.kit.KeyHint { key: "F2", label: "history" },
             tui.kit.KeyHint { key: "tab", label: "next pane" }, tui.kit.KeyHint { key: "q", label: "quit" },
         ] },
     }
@@ -299,7 +341,7 @@ pub fn draw(mut a: App, mut v: tui.View<Msg>) {
             if with_side { draw_side(a, mut v) }
             v.col(width: .Fill, height: .Fill) { mut v =>
                 draw_editor(mut a, width, editor.to_u16(), mut v)
-                draw_results(mut a, width, mut v)
+                if a.past_open { draw_past(mut a, mut v) } else { draw_results(mut a, width, mut v) }
             }
         }
         draw_status(a, status.to_u16(), mut v)

@@ -1,0 +1,66 @@
+/// The queries that were run before, kept per database in a file only the user can read.
+namespace blood_pg
+
+/// How many queries are kept, over all databases.
+priv const KEPT: u64 = 1000
+/// Longer queries, such as pasted dumps, are not kept.
+priv const LONGEST: u64 = 100_000
+
+@derive(std.Json, Eq)
+pub struct Past { pub place: str, pub sql: str }
+
+@derive(std.Json)
+priv struct HistoryFile { queries: Vec<Past> }
+
+/// Where the history is kept, or `None` without a home folder.
+pub fn history_path() -> Option<str> needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if base.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return .None }
+        base = std.path.join(home, ".local/state")
+    }
+    .Some(std.path.join(base, "blood-pg/history.json"))
+}
+
+priv fn read_history(path: str) -> Result<Vec<Past>, str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .Ok([]) }
+        let file = std.json.decode<HistoryFile>(std.sys.Fs.read_text(path)?)?
+        .Ok(file.queries.clone())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read $path: $kind"),
+        std.Malformed { .. } => .Err("$path is not UTF-8 text"),
+        std.json.Bad { .. } => .Err("$path is not valid; fix or remove it"),
+    }
+}
+
+/// The queries run on `place`, oldest first.
+pub fn load_history(path: str, place: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    match read_history(path) {
+        .Err(why) => .Err(why.clone()),
+        .Ok(all) => {
+            let out: Vec<str> = []
+            for past in all { if past.place == place { out.push(past.sql.clone()) } }
+            .Ok(out)
+        },
+    }
+}
+
+/// Whether `sql` may be written to disk. Setting a password puts it in the text of the query.
+pub fn may_keep(sql: str) -> bool { sql.len() <= LONGEST && !sql.lower().contains("password") }
+
+/// Adds `sql` as the latest query on `place`, and says what went wrong if it fails. It reads the
+/// file again first, because another window may have added to it.
+pub fn store_history(path: str, place: str, sql: str) -> Option<str> needs { std.sys.Fs } {
+    if !may_keep(sql) { return .None }
+    let all: Vec<Past> = match read_history(path) { .Ok(all) => all.clone(), .Err(why) => return .Some(why.clone()) }
+    all.retain { past => past.place != place || past.sql != sql }
+    all.push(Past { place: place.clone(), sql: sql.clone() })
+    if all.len() > KEPT { all = all.slice(all.len() - KEPT, all.len()) }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(HistoryFile { queries: all })))?
+        .None
+    } catch { std.sys.IoError { kind, .. } => Option.Some("cannot save $path: $kind") }
+}
