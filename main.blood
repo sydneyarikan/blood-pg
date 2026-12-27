@@ -210,6 +210,27 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
     .Status(if status == 0 { 0 } else { 1 })
 }
 
+/// Hands the work that the list asked for to the background.
+priv fn pass_errand(mut p: Picker, docker: Option<Docker>, errands: std.sync.Channel<Errand>, halt: std.sync.Atomic<bool>) needs { std.sys.Env, std.sys.Fs } {
+    if std.mem.replace(mut p.errand, .None) is .Some(errand) {
+        if errand is .Do(work) {
+            halt.store(false, .Release)
+            match ready(work) {
+                .Ok(work) => { let _ = errands.send(.Do(work.clone())) },
+                .Err(why) => {
+                    p.pages.working = false
+                    p.note = why.replace("\n", " ")
+                    p.failed = true
+                },
+            }
+        } else if docker is .Some(_) { let _ = errands.send(errand.clone()) } else {
+            p.searching = false
+            p.note = "Docker is not installed, so there is nothing to search."
+            p.failed = true
+        }
+    }
+}
+
 /// Shows the connections until one is chosen, saving changes as they are made. Docker is
 /// searched in the background meanwhile.
 priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
@@ -229,6 +250,7 @@ priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
     p.chosen = .None
     p.start = .None
     p.starting = false
+    p.missed = false
     p.searching = false
     let halt = std.sync.Atomic.new<bool>(false)
     if docker is .Some(_) {
@@ -241,7 +263,12 @@ priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
         let status = tui.run(
             mut rt, mut p, run, wake, news,
             { mut p, mut v => draw_picker(mut p, mut v) },
-            { mut p, move msg => picker_update(mut p, move msg) },
+            { mut p, move msg =>
+                let action = picker_update(mut p, move msg)
+                // A message can ask for work too, such as another search after a container stopped.
+                pass_errand(mut p, docker, errands, halt)
+                action
+            },
             { mut p, ev, raw =>
                 p.pages.stamp = now_stamp()
                 let action = picker_event(mut p, ev, raw)
@@ -257,23 +284,7 @@ priv fn show_picker(mut p: Picker, path: str, docker: Option<Docker>) -> i32
                     p.failed = false
                 }
                 if p.pages.halt { halt.store(true, .Release) }
-                if std.mem.replace(mut p.errand, .None) is .Some(errand) {
-                    if errand is .Do(work) {
-                        halt.store(false, .Release)
-                        match ready(work) {
-                            .Ok(work) => { let _ = errands.send(.Do(work.clone())) },
-                            .Err(why) => {
-                                p.pages.working = false
-                                p.note = why.replace("\n", " ")
-                                p.failed = true
-                            },
-                        }
-                    } else if docker is .Some(_) { let _ = errands.send(errand.clone()) } else {
-                        p.searching = false
-                        p.note = "Docker is not installed, so there is nothing to search."
-                        p.failed = true
-                    }
-                }
+                pass_errand(mut p, docker, errands, halt)
                 action
             },
         )

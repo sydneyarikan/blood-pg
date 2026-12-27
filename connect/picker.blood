@@ -15,6 +15,8 @@ pub enum PickMsg {
     /// It runs now and accepts connections.
     Started(Found)
     NotStarted(str)
+    /// Its container was stopped or restarted, and this is how it is now.
+    Switched { now: Found, note: str }
     PickPage(u64)
     /// How far the current work is, and how it ended.
     Progress(str)
@@ -36,6 +38,10 @@ priv const ENV_NAME: u64 = 7
 priv const SSL: u64 = 8
 /// The read-only switch comes after the text fields.
 priv const READ_ONLY: u64 = 9
+
+/// What to do with a container, once the user has said yes.
+@derive(Copy, Eq, Show)
+pub enum Wish { Start, Stop, Restart }
 
 pub struct Form {
     pub texts: Vec<str>
@@ -63,8 +69,12 @@ pub struct Picker {
     pub searching: bool = false
     /// Work for the background, which `main` passes on.
     pub errand: Option<Errand> = .None
-    /// The row to open once its database runs, first asked about and then waited for.
+    /// The row whose container is to be started, stopped or restarted, first asked about and then
+    /// waited for. A started one is opened as well.
     pub start: Option<u64> = .None
+    pub wish: Wish = .Start
+    /// A search ended while the rows had to stay where they are, so it has to be done again.
+    pub missed: bool = false
     pub starting: bool = false
     /// Names of found connections that are to be opened read-only.
     pub guarded: Set<str> = Set.new()
@@ -118,6 +128,7 @@ priv fn open_row(mut p: Picker, row: u64) -> tui.Action {
         }
         if !(f.state is .Running) {
             p.start = .Some(row)
+            p.wish = .Start
             let how = if f.state is .Stopped { "docker start ${f.label}" } else { "docker compose up -d ${f.service}, in ${f.dir}" }
             tell(mut p, "Start ${f.name}? (y/n) This runs: $how", false)
             return .Redraw
@@ -125,6 +136,48 @@ priv fn open_row(mut p: Picker, row: u64) -> tui.Action {
     }
     p.chosen = .Some(row)
     .Quit
+}
+
+/// Asks whether to stop or restart the container behind a row, if there is one that runs.
+priv fn ask_halt(mut p: Picker, row: u64, wish: Wish) {
+    let .Some(i) = p.found_at(row) else {
+        tell(mut p, if p.searching { "Still looking in Docker. Try again in a moment." } else { "This database is not in a container on this computer." }, true)
+        return
+    }
+    let f = p.found[i].clone()
+    if !(f.state is .Running) {
+        tell(mut p, "${f.name} is not running. Enter starts it.", false)
+        return
+    }
+    // One container can hold several databases, and all of them go down together.
+    let others: u64 = 0
+    for other in p.found { if other.container == f.container && other.name != f.name { others += 1 } }
+    let also = if others == 0 { "" } else if others == 1 { " with its other database" } else { " with its $others other databases" }
+    p.start = .Some(row)
+    p.wish = wish
+    tell(mut p, "${if wish is .Stop { "Stop" } else { "Restart" }} ${f.label}$also? Programs using it are cut off. (y/n) This runs: docker ${std.text.join(halt_args(f, wish is .Restart), " ")}", true)
+}
+
+/// Brings all databases of a container up to date: they share its state and its address.
+priv fn take_container(mut p: Picker, now: Found) {
+    for i in 0..p.found.len() {
+        if p.found[i].container == now.container && !now.container.is_empty() {
+            p.found[i].state = now.state
+            p.found[i].host = now.host.clone()
+            p.found[i].port = now.port
+            p.found[i].problem = now.problem.clone()
+        }
+    }
+}
+
+/// Lets the rows move again, and catches up on a search that ended meanwhile.
+priv fn let_go(mut p: Picker) {
+    p.starting = false
+    p.start = .None
+    if p.missed {
+        p.missed = false
+        search(mut p)
+    }
 }
 
 priv fn search(mut p: Picker) {
@@ -138,6 +191,10 @@ priv fn take_found(mut p: Picker, move list: Vec<Found>) {
     let row = p.table.selected
     let name = match p.target(row) { .Some(s) => s.name.clone(), .None => "" }
     p.found = move list
+    select_named(mut p, name)
+}
+
+priv fn select_named(mut p: Picker, name: str) {
     for i in 0..p.count() {
         if p.target(i) is .Some(s) { if s.name == name { p.table.select(i, p.count(), p.rows) } }
     }
@@ -252,26 +309,38 @@ pub fn picker_update(mut p: Picker, move msg: PickMsg) -> tui.Action {
         .Found { list, done, problem } => {
             // A search takes a while, and its result can come at any moment.
             // While a question about a row is open, or its database starts, the rows must not move.
-            if p.start is .None { take_found(mut p, move list) }
+            if p.start is .None { take_found(mut p, move list) } else { p.missed = true }
             p.searching = !done
             if !problem.is_empty() && p.note.is_empty() { tell(mut p, "Docker: $problem", true) }
         },
         .Started(f) => {
             p.starting = false
             let .Some(row) = std.mem.replace(mut p.start, .None) else { return .Redraw }
-            if p.found_at(row) is .Some(i) { p.found[i] = f.clone() }
+            let .Some(index) = p.found_at(row) else { return .Redraw }
+            // One that was only described by a compose file has a container now.
+            if p.found[index].container.is_empty() { p.found[index] = f.clone() } else { take_container(mut p, f) }
             // Saved connections hide the ones they lead to, so look the row up again.
             for i in 0..p.count() {
-                if p.found_at(i) is .Some(at) { if p.found[at] == f && (i == row || row >= p.list.len()) {
+                if p.found_at(i) == .Some(index) && (i == row || row >= p.list.len()) {
                     p.chosen = .Some(i)
                     return .Quit
-                } }
+                }
             }
+            tell(mut p, "It runs now, but at ${f.host}:${f.port}, not where this connection leads. Press e to change that.", true)
+        },
+        .Switched { now, note } => {
+            let row = p.table.selected
+            let name = match p.target(row) { .Some(s) => s.name.clone(), .None => "" }
+            take_container(mut p, now)
+            select_named(mut p, name)
+            tell(mut p, note, false)
+            let_go(mut p)
         },
         .NotStarted(why) => {
-            p.starting = false
-            p.start = .None
             tell(mut p, why, true)
+            let_go(mut p)
+            // It may have gone down all the same, so look what is true now.
+            if p.wish != .Start { search(mut p) }
         },
         .PickPage(row) => {
             if p.pages.working || p.pages.sure is .Some(_) { return .None }
@@ -322,10 +391,17 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
         p.note = ""
         if hit(ev, 'y') && p.found_at(row) is .Some(i) {
             p.starting = true
-            tell(mut p, "Starting ${p.found[i].name}…", false)
-            p.errand = .Some(.Start(p.found[i].clone()))
+            let f = p.found[i].clone()
+            // `match` picks both the words and the work for the background, as a pair.
+            let (doing, errand) = match p.wish {
+                .Start => ("Starting ${f.name}…", Errand.Start(f.clone())),
+                .Stop => ("Stopping ${f.label}… This can take up to a minute.", Errand.Stop(f.clone())),
+                .Restart => ("Restarting ${f.label}… This can take up to a minute.", Errand.Restart(f.clone())),
+            }
+            tell(mut p, doing, false)
+            p.errand = .Some(errand)
         } else {
-            p.start = .None
+            let_go(mut p)
         }
         return .Redraw
     }
@@ -375,6 +451,10 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
         show_copies(mut p, here)
     } else if hit(ev, 'c') {
         choose_to_compare(mut p, here)
+    } else if hit(ev, 'x') {
+        ask_halt(mut p, here, .Stop)
+    } else if hit(ev, 't') {
+        ask_halt(mut p, here, .Restart)
     } else if !saved && (hit(ev, 's') || hit(ev, 'e')) {
         // Saving keeps the password in the connections file, so the form shows it first.
         p.note = ""
@@ -460,6 +540,13 @@ priv fn draw_saved(p: Picker, mut v: tui.View<PickMsg>) {
     }
 }
 
+/// The keys for a question or a page that is open, or none when the usual ones apply.
+priv fn halt_hints(p: Picker) -> Vec<tui.kit.KeyHint> {
+    if p.starting { return [tui.kit.KeyHint { key: "^Q", label: "quit" }] }
+    if p.start is .Some(_) { return [tui.kit.KeyHint { key: "y", label: "yes" }, tui.kit.KeyHint { key: "n", label: "no" }] }
+    page_hints(p)
+}
+
 pub fn draw_picker(mut p: Picker, mut v: tui.View<PickMsg>) {
     let th = v.theme()
     let cols = v.width().to_u64()
@@ -486,12 +573,13 @@ pub fn draw_picker(mut p: Picker, mut v: tui.View<PickMsg>) {
             } else { v.text_untrusted(p.note, width: .Fill, height: .fixed(1), foreground: if p.failed { th.danger.foreground } else { th.ok.foreground }) }
         }
         // The pages for snapshots and comparing are in `copies/screen.blood`.
-        let special = page_hints(p)
+        let special = halt_hints(p)
         let keys: Vec<tui.kit.KeyHint> = if !special.is_empty() { special } else if p.form is .Some(_) { [
             tui.kit.KeyHint { key: "tab", label: "next field" }, tui.kit.KeyHint { key: "space", label: "switch read-only" },
             tui.kit.KeyHint { key: "enter", label: "save" }, tui.kit.KeyHint { key: "esc", label: "back" },
         ] } else { [
-            tui.kit.KeyHint { key: "enter", label: "open" }, tui.kit.KeyHint { key: "b", label: "snapshots and backups" }, tui.kit.KeyHint { key: "c", label: "compare" }, tui.kit.KeyHint { key: "a", label: "add" }, tui.kit.KeyHint { key: "s", label: "save" },
+            tui.kit.KeyHint { key: "enter", label: "open" }, tui.kit.KeyHint { key: "b", label: "snapshots and backups" }, tui.kit.KeyHint { key: "c", label: "compare" },
+            tui.kit.KeyHint { key: "x", label: "stop" }, tui.kit.KeyHint { key: "t", label: "restart" }, tui.kit.KeyHint { key: "a", label: "add" }, tui.kit.KeyHint { key: "s", label: "save" },
             tui.kit.KeyHint { key: "e", label: "edit" }, tui.kit.KeyHint { key: "w", label: "read-only" },
             tui.kit.KeyHint { key: "d", label: "remove" }, tui.kit.KeyHint { key: "r", label: "search again" }, tui.kit.KeyHint { key: "q", label: if p.back.is_empty() { "quit" } else { "back" } },
         ] }

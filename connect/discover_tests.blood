@@ -94,6 +94,57 @@ test "a found database opens like a saved one, unless it has to start first" {
     if p.target(2) is .Some(s) { assert s.port == 5500 } else { assert false }
 }
 
+test "a running container can be stopped and restarted, with all its databases" {
+    let p = Picker { list: [] }
+    let list = docker_list()
+    let second = list[0].clone()
+    second.name = "shop/db/extra"
+    second.database = "extra"
+    list.push(second)
+    let _ = picker_update(mut p, .Found { list: list.clone(), done: true, problem: "" })
+    let _ = tap(mut p, 'x')
+    assert p.note.contains("docker stop -t 60 shop-db-1") && p.note.contains("with its other database") && p.errand is .None
+    // Anything but `y` leaves it running.
+    let _ = tap(mut p, terminal.KEY_ENTER)
+    assert p.errand is .None && p.start is .None
+    let _ = tap(mut p, 'x')
+    let _ = tap(mut p, 'y')
+    assert p.errand is .Some(.Stop(_)) && p.starting
+    // A search that ends now must not move the rows, but is made up for later.
+    p.errand = .None
+    let _ = picker_update(mut p, .Found { list: [], done: true, problem: "" })
+    assert p.count() == 4
+    let now = list[0].clone()
+    now.state = .Stopped
+    let _ = picker_update(mut p, .Switched { now, note: "Stopped" })
+    assert p.found[0].state is .Stopped && p.found[3].state is .Stopped && p.found[1].state is .Running
+    assert !p.starting && p.start is .None && p.errand is .Some(.Search)
+    // It is down already, so there is nothing to restart.
+    let _ = tap(mut p, 't')
+    assert p.start is .None && p.note.contains("not running")
+    // Starting it for the second database opens that one, and not the first.
+    let _ = tap(mut p, terminal.KEY_END)
+    let _ = tap(mut p, terminal.KEY_ENTER)
+    let _ = tap(mut p, 'y')
+    let again = list[0].clone()
+    again.port = 5555
+    assert picker_update(mut p, .Started(again)) is .Quit
+    if p.target(p.chosen ?? 99) is .Some(s) { assert s.database == "extra" && s.port == 5555 } else { assert false }
+}
+
+test "restarting can fail, and then the list is read again" {
+    let p = Picker { list: [Saved { name: "far", host: "db.example.com", user: "me", database: "me" }] }
+    let _ = picker_update(mut p, .Found { list: docker_list(), done: true, problem: "" })
+    let _ = tap(mut p, 'x')
+    assert p.start is .None && p.note.contains("not in a container")
+    let _ = tap(mut p, terminal.KEY_DOWN)
+    let _ = tap(mut p, 't')
+    let _ = tap(mut p, 'y')
+    assert p.errand is .Some(.Restart(_))
+    let _ = picker_update(mut p, .NotStarted("no"))
+    assert p.failed && !p.starting && p.errand is .Some(.Search)
+}
+
 test "a saved connection stands for the container it leads to" {
     let p = Picker { list: [Saved { name: "mine", host: "localhost", port: 5433, user: "me", database: "me", read_only: true }] }
     let _ = picker_update(mut p, .Found { list: docker_list(), done: true, problem: "" })

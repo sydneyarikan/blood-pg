@@ -21,6 +21,8 @@ The list shows, next to the connections you saved:
 
 `Enter` opens one. If it is not running, it asks before it starts it. `F9` brings the list back, to switch to another database; your tabs and results are still there when you return. `s` saves a found database as a connection, and `r` searches again.
 
+`x` stops a running container and `t` restarts it. Both ask first and show the command. Programs that use the database lose their connection, and the data stays. PostgreSQL gets a minute to shut down properly.
+
 User, password and database are read from the container or from the compose file and its `.env`. Passwords found this way stay in memory and are not written to disk, unless you save the connection.
 
 It needs the `docker` command, and permission to use it. Hidden folders and those like `node_modules` are not searched.

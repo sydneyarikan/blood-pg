@@ -63,6 +63,10 @@ pub enum Errand {
     Search
     /// Start this one and wait until it answers.
     Start(Found)
+    /// Stop its container.
+    Stop(Found)
+    /// Stop its container, start it again, and wait until it answers.
+    Restart(Found)
     /// Copy, restore or compare databases.
     Do(Work)
 }
@@ -382,9 +386,44 @@ priv fn start_found(d: Docker, f: Found, stop: std.sync.Atomic<bool>) -> Result<
 {
     // Creating one may have to download its image first.
     let ran = if f.state is .Missing { order_docker(d, f.dir, compose_args(f.file, ["up", "-d", f.service.clone()]), 600) } else { order_docker(d, "", ["start", f.container.clone()], 60) }
-    // A container that runs is not ready yet: PostgreSQL needs a moment. So this tries to connect twice
-    // a second, for half a minute or a little more.
     if ran is .Err(why) { return .Err(why.clone()) }
+    wait_for_found(d, f, stop)
+}
+
+/// How long a server may take to shut down, in seconds. Docker kills it after that, which loses no
+/// data, but the next start then takes longer. Its own limit of 10 is short for a busy database.
+priv const PATIENCE: u64 = 60
+
+/// The command that stops or restarts `f`. The same words are shown before it runs.
+pub fn halt_args(f: Found, restart: bool) -> Vec<str> { [if restart { "restart" } else { "stop" }, "-t", "$PATIENCE", f.label.clone()] }
+
+/// Stops `f`, and returns it as it is then.
+priv fn stop_found(d: Docker, f: Found) -> Result<Found, str> needs { std.sys.Process } {
+    // A little longer than Docker itself waits, so that it can finish.
+    match order_docker(d, "", halt_args(f, false), PATIENCE + 30) {
+        .Err(why) => .Err(why.clone()),
+        .Ok(_) => {
+            let now = f.clone()
+            now.state = .Stopped
+            .Ok(now)
+        },
+    }
+}
+
+/// Restarts `f`, and returns it as it is once it accepts connections again.
+priv fn restart_found(d: Docker, f: Found, stop: std.sync.Atomic<bool>) -> Result<Found, str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    if order_docker(d, "", halt_args(f, true), PATIENCE + 90) is .Err(why) { return .Err(why.clone()) }
+    wait_for_found(d, f, stop)
+}
+
+/// Waits until `f`, which was just started, accepts connections.
+priv fn wait_for_found(d: Docker, f: Found, stop: std.sync.Atomic<bool>) -> Result<Found, str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    // A container that runs is not ready yet: PostgreSQL needs a moment. So this tries to connect
+    // twice a second, for half a minute or a little more.
     let last = "it did not start"
     for _i in 0..60u64 {
         if stop.load(.Acquire) { return .Err("stopped waiting") }
@@ -424,6 +463,18 @@ pub fn serve_errands(docker: Option<Docker>, errands: std.sync.Channel<Errand>, 
             .Do(_) => {},
             .Start(f) => {
                 let _ = news.send(match start_found(d, f, stop) { .Ok(now) => PickMsg.Started(now.clone()), .Err(why) => PickMsg.NotStarted("Cannot start ${f.name}: $why") })
+            },
+            .Stop(f) => {
+                let _ = news.send(match stop_found(d, f) {
+                    .Ok(now) => PickMsg.Switched { now: now.clone(), note: "Stopped ${f.label}. Enter starts it again." },
+                    .Err(why) => PickMsg.NotStarted("Cannot stop ${f.label}: $why"),
+                })
+            },
+            .Restart(f) => {
+                let _ = news.send(match restart_found(d, f, stop) {
+                    .Ok(now) => PickMsg.Switched { now: now.clone(), note: "Restarted ${f.label}. It accepts connections again." },
+                    .Err(why) => PickMsg.NotStarted("Restarting ${f.label}: $why"),
+                })
             },
             .Search => {
                 let all: Vec<Found> = []
