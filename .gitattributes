@@ -1,1 +1,6 @@
 * text=auto eol=lf
+
+# GitHub does not know Blood yet, so it colours these files like Rust, which looks much the same.
+# `-linguist-detectable` keeps it from listing the project as written in Rust.
+# Delete these lines once GitHub knows Blood: https://github.com/github-linguist/linguist/pull/8427
+*.blood linguist-language=Rust -linguist-detectable

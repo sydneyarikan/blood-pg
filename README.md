@@ -1,6 +1,6 @@
 # blood-pg
 
-A PostgreSQL and Redis client for the terminal. It finds the databases in your Docker containers by itself, so most of the time there is nothing to set up.
+A PostgreSQL and Redis client for the terminal, written in [Blood](https://blood-lang.org), a new and experimental language. It finds the databases in your Docker containers by itself, so most of the time there is nothing to set up.
 
 **[Read the tutorial](https://sydneyarikan.github.io/blood-pg/)**: from a practice database to your first query, and on to everything else.
 
