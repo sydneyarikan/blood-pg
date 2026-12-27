@@ -10,21 +10,16 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  pages: write
-  id-token: write
 # If two changes come close together, they go online one after the other.
 concurrency:
   group: pages
   cancel-in-progress: false
 jobs:
-  tutorial:
+  make:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Blood
         run: |
           sudo apt-get update -qq
@@ -39,8 +34,20 @@ jobs:
           blood pkg fetch
           blood test -k "the chapters in the program"
           blood run blood_pg.main -- docs site
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+  # A job of its own: right after the upload, in the same job, GitHub did not find the pages yet.
+  publish:
+    needs: make
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
