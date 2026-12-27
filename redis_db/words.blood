@@ -1,0 +1,164 @@
+/// Redis commands as text: splitting what the user types into words, writing words so that they
+/// can be typed again, and telling which commands are harmless.
+///
+/// A key or value in Redis is any row of bytes, not always text. So a word is a `Vec<u8>` here, a
+/// list of bytes, and only what is shown on screen is a `str`. Nothing in this file needs a server.
+namespace blood_pg
+
+/// `text` as the bytes of a word.
+pub fn word(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    // Letters are numbers, so `b - '0'` is the value of a digit.
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None }
+}
+
+/// The words of a command, split the way `redis-cli` does: at spaces, except inside quotes. In
+/// double quotes `\n`, `\t`, `\"` and `\x00` have a meaning; in single quotes only `\'` has.
+pub fn split_command(line: str) -> Result<Vec<Vec<u8>>, str> {
+    let out: Vec<Vec<u8>> = []
+    let n = line.len()
+    let i: u64 = 0
+    while true {
+        while i < n && is_space(line.byte(i)) { i += 1 }
+        if i >= n { return .Ok(out) }
+        let now: Vec<u8> = []
+        while i < n && !is_space(line.byte(i)) {
+            let quote = line.byte(i)
+            i += 1
+            if quote != '"' && quote != '\'' {
+                now.push(quote)
+                continue
+            }
+            let closed = false
+            while i < n && !closed {
+                let b = line.byte(i)
+                if b == quote {
+                    closed = true
+                    i += 1
+                } else if b == '\\' && i + 1 < n && quote == '"' {
+                    let next = line.byte(i + 1)
+                    let first: Option<u8> = if next == 'x' && i + 3 < n { hex_digit(line.byte(i + 2)) } else { .None }
+                    let second: Option<u8> = if next == 'x' && i + 3 < n { hex_digit(line.byte(i + 3)) } else { .None }
+                    if first is .Some(high) { if second is .Some(low) {
+                        now.push(high * 16 + low)
+                        i += 4
+                        continue
+                    } }
+                    now.push(if next == 'n' { '\n' } else if next == 'r' { '\r' } else if next == 't' { '\t' } else { next })
+                    i += 2
+                } else if b == '\\' && i + 1 < n && line.byte(i + 1) == '\'' {
+                    now.push('\'')
+                    i += 2
+                } else {
+                    now.push(b)
+                    i += 1
+                }
+            }
+            if !closed { return .Err("A quote is not closed") }
+            if i < n && !is_space(line.byte(i)) { return .Err("Put a space after the closing quote") }
+        }
+        out.push(now)
+    }
+    .Ok(out)
+}
+
+priv fn hex_text(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let high = (b / 16).to_u64()
+    let low = (b % 16).to_u64()
+    "\\x${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+/// Bytes as they are shown: text as it is, and anything else with `\x..` for what is no letter.
+pub fn bytes_text(bytes: [u8]) -> str {
+    // `is .Some` tests the outcome, and names the text in one step.
+    if (try std.text.from_utf8_slice(bytes)).ok() is .Some(text) { return text }
+    let out: str = ""
+    for b in bytes { if b >= 32 && b < 127 && b != '\\' { std.text.push_scalar(mut out, b.to_u32()) } else { out.push(hex_text(b)) } }
+    out
+}
+
+/// A word as it can be typed, in quotes when it needs them. [[split_command]] gives it back.
+pub fn quote_word(bytes: [u8]) -> str {
+    let plain = bytes.len() > 0
+    for b in bytes { if !(is_word_byte(b) && b < 128) && b != ':' && b != '.' && b != '-' && b != '/' && b != '@' && b != '*' && b != '+' && b != '%' && b != ',' && b != '=' { plain = false } }
+    if plain { return bytes_text(bytes) }
+    let text: Option<str> = (try std.text.from_utf8_slice(bytes)).ok()
+    let out: str = "\""
+    if text is .Some(whole) {
+        for c in whole.chars() {
+            if c == '"' || c == '\\' { out.push("\\") }
+            if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") }
+            else if c < 32 || c == 127 { out.push(hex_text(c.to_u8())) } else { std.text.push_scalar(mut out, c) }
+        }
+    } else {
+        for b in bytes { if b >= 32 && b < 127 && b != '\\' && b != '"' { std.text.push_scalar(mut out, b.to_u32()) } else { out.push(hex_text(b)) } }
+    }
+    out.push("\"")
+    out
+}
+
+/// A whole command as it can be typed.
+pub fn command_text(words: Vec<Vec<u8>>) -> str {
+    let out: Vec<str> = []
+    for w in words { out.push(quote_word(w)) }
+    std.text.join(out, " ")
+}
+
+/// The pattern for a search. A plain word is looked for anywhere in a key; `*`, `?` and `[` mean
+/// what they do in Redis.
+pub fn key_pattern(typed: str) -> str {
+    if typed.is_empty() { return "" }
+    if typed.contains("*") || typed.contains("?") || typed.contains("[") { typed.clone() } else { "*${typed.replace("\\", "\\\\")}*" }
+}
+
+priv fn upper_word(words: Vec<Vec<u8>>, at: u64) -> str { if at < words.len() { bytes_text(words[at]).upper() } else { "" } }
+
+/// Why a command cannot be run here, if so. These change how the connection itself works, for
+/// example by sending messages without being asked, and the screen could not follow.
+pub fn refused(words: Vec<Vec<u8>>) -> Option<str> {
+    let name = upper_word(words, 0)
+    for other in ["SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "MONITOR", "SYNC", "PSYNC"] {
+        if name == other { return .Some("$name sends messages without end, which this screen cannot show") }
+    }
+    for other in ["MULTI", "EXEC", "DISCARD", "WATCH"] { if name == other { return .Some("Commands run one at a time here, so $name has no use. A script does several at once: EVAL") } }
+    for other in ["HELLO", "RESET", "QUIT", "AUTH"] { if name == other { return .Some("$name would change this connection. Edit it in the list of connections instead") } }
+    if name == "CLIENT" && upper_word(words, 1) == "REPLY" { return .Some("CLIENT REPLY would leave this screen without answers") }
+    .None
+}
+
+/// What to ask before a command that can do great damage in one go.
+pub fn drastic(words: Vec<Vec<u8>>, db: u32) -> Option<str> {
+    let name = upper_word(words, 0)
+    let second = upper_word(words, 1)
+    if name == "FLUSHALL" { return .Some("Delete ALL keys in ALL databases of this server?") }
+    if name == "FLUSHDB" { return .Some("Delete ALL keys in database $db?") }
+    if name == "SHUTDOWN" { return .Some("Shut the server down?") }
+    if name == "SWAPDB" { return .Some("Swap two whole databases, for everyone who uses them?") }
+    if name == "DEBUG" || (name == "SCRIPT" && second == "FLUSH") || (name == "FUNCTION" && second == "FLUSH") || (name == "CONFIG" && second == "SET") || (name == "CONFIG" && second == "REWRITE") {
+        return .Some("$name ${second} affects the whole server. Run it?")
+    }
+    .None
+}
+
+/// Commands that only look, although the server does not mark them as reading.
+pub fn only_looks(words: Vec<Vec<u8>>) -> bool {
+    let name = upper_word(words, 0)
+    for other in ["INFO", "PING", "ECHO", "SELECT", "TIME", "LASTSAVE", "COMMAND", "LOLWUT", "ROLE"] { if name == other { return true } }
+    let both = "$name ${upper_word(words, 1)}"
+    for other in ["CONFIG GET", "CLIENT LIST", "CLIENT INFO", "CLIENT ID", "CLIENT GETNAME", "SLOWLOG GET", "SLOWLOG LEN", "MEMORY USAGE", "MEMORY STATS", "MEMORY DOCTOR",
+        "OBJECT ENCODING", "OBJECT FREQ", "OBJECT IDLETIME", "OBJECT REFCOUNT", "XINFO STREAM", "XINFO GROUPS", "XINFO CONSUMERS", "PUBSUB CHANNELS", "PUBSUB NUMSUB", "PUBSUB NUMPAT",
+        "LATENCY LATEST", "LATENCY HISTORY", "ACL WHOAMI", "ACL LIST", "ACL CAT", "CLUSTER INFO", "CLUSTER NODES", "MODULE LIST", "FUNCTION LIST", "SCRIPT EXISTS"] { if both == other { return true } }
+    false
+}
+
+/// How long a key still lives, from the milliseconds that `PTTL` tells.
+pub fn life_told(ms: i64) -> str {
+    if ms == -1 { return "never expires" }
+    if ms < 0 { return "" }
+    let s = ms / 1000
+    if s < 1 { "expires in $ms ms" } else if s < 120 { "expires in $s s" } else if s < 7200 { "expires in ${s / 60} min" }
+    else if s < 172_800 { "expires in ${s / 3600} h" } else { "expires in ${s / 86_400} days" }
+}

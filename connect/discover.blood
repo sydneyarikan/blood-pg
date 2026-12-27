@@ -1,4 +1,4 @@
-/// Finds PostgreSQL in Docker: the containers there are, and the services that compose files in
+/// Finds PostgreSQL and Redis in Docker: the containers there are, and the services that compose files in
 /// the home folder describe. Passwords found on the way stay in memory.
 ///
 /// There are two sources. `docker inspect` describes the containers that exist, and compose files
@@ -36,6 +36,8 @@ pub struct Found {
     pub dir: str = ""
     pub service: str = ""
     pub file: str = ""
+    /// `postgres` or `redis`.
+    pub engine: str = "postgres"
     /// Why it cannot be used.
     pub problem: str = ""
 }
@@ -156,6 +158,55 @@ priv fn is_postgres(image: str, env: Map<str, str>, port_known: bool) -> bool {
     port_known && (env.contains_str("PGDATA") || env.contains_str("PG_MAJOR"))
 }
 
+/// Whether this is a Redis server, or one of those that speak the same language.
+priv fn is_redis(image: str) -> bool {
+    let name = image.lower()
+    if (try name.rfind("/")).ok() is .Some(slash) { name = name[slash + 1..].clone() }
+    // Programs that only use Redis or watch over it.
+    for other in ["exporter", "insight", "commander", "sentinel", "admin", "browser"] { if name.contains(other) { return false } }
+    for own in ["redis", "valkey", "keydb", "dragonfly"] { if name.contains(own) { return true } }
+    false
+}
+
+/// The password a Redis server was started with: `--requirepass` in its command, which may also be
+/// one text for a shell, or a variable.
+pub fn redis_password(command: Vec<str>, env: Map<str, str>) -> str {
+    let words: Vec<str> = []
+    for part in command {
+        if part.contains(" ") && part.contains("--requirepass") {
+            // A line for a shell, so it has to be split into words first.
+            if split_command(part) is .Ok(inner) { for w in inner { words.push(bytes_text(w)) } }
+        } else { words.push(part.clone()) }
+    }
+    for i in 0..words.len() {
+        let value = ""
+        if words[i] == "--requirepass" && i + 1 < words.len() { value = words[i + 1].clone() } else if words[i].starts_with("--requirepass=") { value = words[i][14..].clone() }
+        if value.is_empty() { continue }
+        // `$NAME` and `${NAME}` stand for a variable. In a Blood text, `$$` is a plain dollar.
+        if value.starts_with("$$") {
+            let name = value.replace("$$", "").replace("{", "").replace("}", "")
+            return env.lookup(name) ?? ""
+        }
+        return value
+    }
+    in_env(env, ["REDIS_PASSWORD", "VALKEY_PASSWORD"])
+}
+
+/// Makes `f` a Redis database: number 0, and no user, which means the one called `default`.
+priv fn sign_in_redis(mut f: Found, command: Vec<str>, env: Map<str, str>) {
+    f.engine = "redis"
+    f.user = ""
+    f.database = "0"
+    f.password = redis_password(command, env)
+}
+
+/// The texts in the list at `at`.
+priv fn json_texts(j: Vec<JsonLine>, at: Option<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    if at is .Some(list) { for i in json_children(j, list) { out.push(j[i].text.clone()) } }
+    out
+}
+
 /// Fills in what the official image's variables, or Bitnami's, say about signing in.
 priv fn sign_in(mut f: Found, env: Map<str, str>) {
     let user = in_env(env, ["POSTGRES_USER", "POSTGRESQL_USERNAME", "POSTGRESQL_USER"])
@@ -183,11 +234,12 @@ pub fn read_containers(text: str, mut secrets: Vec<(u64, str)>) -> Vec<Found> {
                 if (try j[i].text.find("=")).ok() is .Some(eq) { env.insert(j[i].text[..eq].clone(), j[i].text[eq + 1..].clone()) }
             }
         }
-        let inner = in_env(env, ["PGPORT", "POSTGRESQL_PORT_NUMBER"])
-        if inner.is_empty() { inner = "5432" }
-        let exposed = json_find(j, c, ["Config", "ExposedPorts", "$inner/tcp"]) is .Some(_)
         let image = json_text(j, c, ["Config", "Image"])
-        if !is_postgres(image, env, exposed) { continue }
+        let is_red = is_redis(image)
+        let inner = if is_red { in_env(env, ["REDIS_PORT_NUMBER", "VALKEY_PORT_NUMBER"]) } else { in_env(env, ["PGPORT", "POSTGRESQL_PORT_NUMBER"]) }
+        if inner.is_empty() { inner = if is_red { "6379" } else { "5432" } }
+        let exposed = json_find(j, c, ["Config", "ExposedPorts", "$inner/tcp"]) is .Some(_)
+        if !is_red && !is_postgres(image, env, exposed) { continue }
         let running = json_text(j, c, ["State", "Running"]) == "true"
         let label = json_text(j, c, ["Name"]).replace("/", "")
         let f = Found { name: label.clone(), label, state: if running { .Running } else { .Stopped }, image, container: json_text(j, c, ["Id"]) }
@@ -195,7 +247,7 @@ pub fn read_containers(text: str, mut secrets: Vec<(u64, str)>) -> Vec<Found> {
         f.service = json_text(j, c, ["Config", "Labels", "com.docker.compose.service"])
         f.dir = json_text(j, c, ["Config", "Labels", "com.docker.compose.project.working_dir"])
         if !project.is_empty() && !f.service.is_empty() { f.name = "$project/${f.service}" }
-        sign_in(mut f, env)
+        if is_red { sign_in_redis(mut f, json_texts(j, json_find(j, c, ["Config", "Cmd"])), env) } else { sign_in(mut f, env) }
         // A stopped container has no ports, only the wish for them.
         let ports = if running { json_find(j, c, ["NetworkSettings", "Ports", "$inner/tcp"]) } else { json_find(j, c, ["HostConfig", "PortBindings", "$inner/tcp"]) }
         let published = false
@@ -210,14 +262,14 @@ pub fn read_containers(text: str, mut secrets: Vec<(u64, str)>) -> Vec<Found> {
         }
         if !published && running {
             // On Linux the container's own address works too.
-            f.port = std.num.parse_u64(inner) ?? 5432
+            f.port = std.num.parse_u64(inner) ?? 0
             f.host = ""
             if json_find(j, c, ["NetworkSettings", "Networks"]) is .Some(list) {
                 for n in json_children(j, list) { if f.host.is_empty() { f.host = json_text(j, n, ["IPAddress"]) } }
             }
             if f.host.is_empty() { f.problem = "it publishes no port and has no address of its own" }
         }
-        let file = in_env(env, ["POSTGRES_PASSWORD_FILE", "POSTGRESQL_PASSWORD_FILE"])
+        let file = in_env(env, ["POSTGRES_PASSWORD_FILE", "POSTGRESQL_PASSWORD_FILE", "REDIS_PASSWORD_FILE"])
         if f.password.is_empty() && !file.is_empty() {
             if json_find(j, c, ["Mounts"]) is .Some(list) {
                 for m in json_children(j, list) {
@@ -242,19 +294,25 @@ pub fn read_compose(text: str, dir: str, file: str) -> Vec<Found> {
         }
         let image = json_text(j, s, ["image"])
         let f = Found { name: "${json_text(j, 0, ["name"])}/${j[s].key}", state: .Missing, image: image.clone(), dir: dir.clone(), service: j[s].key.clone(), file: file.clone() }
+        let is_red = is_redis(image)
+        let inner = if is_red { "6379" } else { "5432" }
         let known = false
         if json_child(j, s, "ports") is .Some(list) {
             for p in json_children(j, list) {
-                if json_text(j, p, ["target"]) != "5432" || known { continue }
+                if json_text(j, p, ["target"]) != inner || known { continue }
                 known = true
                 f.host = reachable(json_text(j, p, ["host_ip"]))
-                f.port = std.num.parse_u64(json_text(j, p, ["published"])) ?? 5432
+                f.port = std.num.parse_u64(json_text(j, p, ["published"])) ?? std.num.parse_u64(inner) ?? 0
             }
         }
         // A service without an image is built here, so go by the variables the server image reads.
         let built = image.is_empty() && known && env.contains_str("POSTGRES_PASSWORD")
-        if !built && !is_postgres(image, env, known) { continue }
-        sign_in(mut f, env)
+        if !built && !is_red && !is_postgres(image, env, known) { continue }
+        if is_red {
+            // Docker's own port, until the container exists and has an address.
+            if !known { f.port = 6379 }
+            sign_in_redis(mut f, json_texts(j, json_child(j, s, "command")), env)
+        } else { sign_in(mut f, env) }
         out.push(move f)
     }
     out
@@ -263,12 +321,12 @@ pub fn read_compose(text: str, dir: str, file: str) -> Vec<Found> {
 /// Whether `f` is where `s` connects to.
 pub fn same_place(s: Saved, f: Found) -> bool {
     let local = s.host == "localhost" && f.host == "127.0.0.1"
-    (s.host == f.host || local) && s.port == f.port && s.user == f.user && s.database == f.database
+    (s.host == f.host || local) && s.port == f.port && s.engine == f.engine && (s.user == f.user || (f.user.is_empty() && s.user == "default")) && s.database == f.database
 }
 
 /// `f` as a connection that can be opened or saved.
 pub fn as_saved(f: Found, read_only: bool) -> Saved {
-    Saved { name: f.name.clone(), host: f.host.clone(), port: f.port, user: f.user.clone(), database: f.database.clone(), password: f.password.clone(), read_only }
+    Saved { name: f.name.clone(), host: f.host.clone(), port: f.port, user: f.user.clone(), database: f.database.clone(), password: f.password.clone(), read_only, engine: f.engine.clone() }
 }
 
 /// All PostgreSQL containers, running or not.
@@ -313,7 +371,7 @@ priv const MOST_FOLDERS: u64 = 300_000
 
 // Folders still to visit wait in the list `todo`. Each one visited adds the folders inside it, until
 // the list is empty. `stop` is checked in between, so leaving the screen ends the search.
-/// The compose files under `home` that mention PostgreSQL, as a folder and a file name. The name
+/// The compose files under `home` that mention PostgreSQL or Redis, as a folder and a file name. The name
 /// is empty when Docker finds the file by itself.
 pub fn find_compose(home: str, stop: std.sync.Atomic<bool>) -> Vec<(str, str)> needs { std.sys.Fs } {
     let out: Vec<(str, str)> = []
@@ -333,7 +391,7 @@ pub fn find_compose(home: str, stop: std.sync.Atomic<bool>) -> Vec<(str, str)> n
             } else if e.kind is .File && is_compose(e.name) {
                 let bytes = try { std.sys.Fs.read_text(std.path.join(dir, e.name))? } catch { _ => continue }
                 let text = bytes.lower()
-                if !text.contains("postg") && !text.contains("timescale") && !text.contains("pgvect") && !text.contains("paradedb") { continue }
+                if !text.contains("postg") && !text.contains("timescale") && !text.contains("pgvect") && !text.contains("paradedb") && !text.contains("redis") && !text.contains("valkey") && !text.contains("keydb") && !text.contains("dragonfly") { continue }
                 for name in ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"] { if e.name == name { usual = true } }
                 files.push(e.name.clone())
             }
@@ -359,6 +417,7 @@ priv fn other_databases(f: Found) -> Vec<Found>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     let out: Vec<Found> = []
+    if f.engine == "redis" { return other_redis(f) }
     try {
         let conn = pg.connect(found_config(f))?
         defer conn.close()
@@ -374,6 +433,31 @@ priv fn other_databases(f: Found) -> Vec<Found>
         }
         out
     } catch { _ => [] }
+}
+
+/// The numbered databases of a Redis server that hold something, besides number 0.
+priv fn other_redis(f: Found) -> Vec<Found>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let out: Vec<Found> = []
+    let info: Option<str> = (try redis_facts(f, "keyspace")).ok()
+    for n in filled_databases(info ?? "") {
+        if n == 0 { continue }
+        let other = f.clone()
+        other.name = "${f.name}/$n"
+        other.database = "$n"
+        out.push(move other)
+    }
+    out
+}
+
+/// Connects to `f` and asks for one part of `INFO`.
+priv fn redis_facts(f: Found, part: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error }
+{
+    let c = redis_connect(redis.Config { host: f.host.clone(), port: f.port.to_u16(), username: f.user.clone(), password: f.password.clone(), client_name: "blood-pg", connect_timeout_ms: 3000, read_timeout_ms: 3000 })?
+    defer c.close()
+    bytes_text(raw_of(call(mut c, [word("INFO"), word(part)])?))
 }
 
 priv fn found_config(f: Found) -> pg.Config {
@@ -433,14 +517,17 @@ priv fn wait_for_found(d: Docker, f: Found, stop: std.sync.Atomic<bool>) -> Resu
             .Ok(all) => for c in all {
                 let same = if f.container.is_empty() { c.dir == f.dir && c.service == f.service } else { c.container == f.container }
                 if !same || !(c.state is .Running) { continue }
-                let answered: Option<str> = try {
+                let answered: Option<str> = if c.engine == "redis" { try {
+                    let _ = redis_facts(c, "server")?
+                    .None
+                } catch { e => Option.Some(redis_trouble(e)) } } else { try {
                     let conn = pg.connect(found_config(c))?
                     conn.close()
                     .None
-                } catch { e => Option.Some(explain(e, "", std.u64.MAX)) }
+                } catch { e => Option.Some(explain(e, "", std.u64.MAX)) } }
                 match answered { .None => return .Ok(c.clone()), .Some(why) => last = why.clone() }
                 // Waiting does not help against a wrong password.
-                if last.contains("28P01") || last.contains("28000") || last.contains("3D000") { return .Err(last) }
+                if last.contains("28P01") || last.contains("28000") || last.contains("3D000") || last.contains("WRONGPASS") || last.contains("NOAUTH") { return .Err(last) }
             },
         }
         // Leaving the list ends the wait.

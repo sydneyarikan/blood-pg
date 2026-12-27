@@ -1,7 +1,7 @@
-/// `blood-pg [URL]`: a PostgreSQL client for the terminal.
+/// `blood-pg [URL]`: a PostgreSQL and Redis client for the terminal.
 ///
 /// Start reading here. The program has two screens: the list of connections ([[show_picker]]) and
-/// the work with one database ([[show_screen]]). [[work]] goes back and forth between them.
+/// the work with one database ([[show_screen]], or [[show_redis]] for Redis). [[work]] goes back and forth between them.
 ///
 /// Both screens are built the same way, and it helps to know this before reading on:
 ///
@@ -29,7 +29,7 @@
 namespace blood_pg
 
 // `const` is a value known when the program is built. `\n` in a text is a line break.
-priv const USAGE: str = "usage: blood-pg [NAME | postgres://USER@HOST:PORT/DATABASE]\n\nWithout arguments it lists your saved connections and the PostgreSQL databases in Docker;\nNAME opens one of them directly. F9 goes back to the list.\nIf PGHOST, PGUSER or PGDATABASE is set, it connects there instead, also using PGPORT and PGSSLMODE.\nPGPASSWORD is used whenever a URL has no password.\n"
+priv const USAGE: str = "usage: blood-pg [NAME | postgres://USER@HOST:PORT/DATABASE | redis://HOST:PORT/NUMBER]\n\nWithout arguments it lists your saved connections and the PostgreSQL and Redis databases in Docker;\nNAME opens one of them directly. F9 goes back to the list.\nIf PGHOST, PGUSER or PGDATABASE is set, it connects there instead, also using PGPORT and PGSSLMODE.\nPGPASSWORD is used whenever a URL has no password.\n"
 
 /// Where to connect: `url` when there is one, else the usual `PG*` variables.
 pub fn read_config(url: str) -> pg.Config needs { std.sys.Env } fails { pg.Error } {
@@ -210,6 +210,77 @@ priv fn show_screen(config: pg.Config, name: str, read_only: bool, script: str, 
     .Status(if status == 0 { 0 } else { 1 })
 }
 
+/// Hands over what the last event on the Redis screen asked for. See `pass_on` above.
+priv fn pass_redis(mut r: RedisApp, jobs: std.sync.Channel<RedisJob>, stop: std.sync.Atomic<bool>, unblocks: std.sync.Channel<i64>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    for line in std.mem.take(mut r.unsaved) {
+        if history_path() is .Some(path) {
+            if store_history(path, r.address, line) is .Some(why) { inform(mut r, "The history is not saved: $why", true) }
+        }
+    }
+    if std.mem.replace(mut r.copied, .None) is .Some((what, text)) {
+        inform(mut r, if copy_out(text) { "Copied the $what" } else { "Sent the $what to the terminal's clipboard. If pasting gives nothing, install wl-clipboard or xclip." }, false)
+    }
+    for job in move std.mem.take(mut r.jobs) {
+        stop.store(false, .Release)
+        let _ = jobs.send(move job)
+    }
+    if r.cancel {
+        r.cancel = false
+        stop.store(true, .Release)
+        let _ = unblocks.send(r.id)
+    }
+}
+
+/// Works with one Redis database until the user leaves it. It has the same parts as `show_screen`:
+/// queues, tasks that work in the background, and the loop of the screen.
+priv fn show_redis(config: redis.Config, name: str, read_only: bool) -> Ended
+    needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    let run = tui.RunConfig { title: "blood-pg", tick_ms: 100 }
+    let rt = tui.Runtime.new<RedisMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), run)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let news = std.sync.Channel.new<RedisMsg>(0)
+    defer std.sync.Channel.release(news)
+    let jobs = std.sync.Channel.new<RedisJob>(0)
+    defer std.sync.Channel.release(jobs)
+    let unblocks = std.sync.Channel.new<i64>(0)
+    defer std.sync.Channel.release(unblocks)
+    let waker = wake.waker()
+    let address = "redis://${config.host}:${config.port}"
+    // `pending: 0`: the first job is ordered once the server has answered.
+    let r = RedisApp { place: if name.is_empty() { address.clone() } else { "$name · $address" }, address, read_only, db: config.db }
+    if history_path() is .Some(path) { if load_history(path, r.address) is .Ok(list) { r.past = list.clone() } }
+    let stop = std.sync.Atomic.new<bool>(false)
+    let status = scope {
+        let worker = fork { serve_redis(config, read_only, jobs, stop, news, waker) }
+        let helper = fork { serve_unblocks(config, unblocks, news, waker) }
+        let status = tui.run(
+            mut rt, mut r, run, wake, news,
+            { mut r, mut v => draw_redis(mut r, mut v) },
+            { mut r, move msg =>
+                let action = redis_update(mut r, move msg)
+                pass_redis(mut r, jobs, stop, unblocks)
+                action
+            },
+            { mut r, ev, raw =>
+                let action = redis_event(mut r, ev, raw)
+                pass_redis(mut r, jobs, stop, unblocks)
+                action
+            },
+        )
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(unblocks)
+        // Cancelling ends a task that waits for the server, for example in `BLPOP`.
+        std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move helper)
+        status
+    }
+    if r.fatal is .Some(why) { return .Unreachable("cannot connect to ${terminal.sanitize_visible(r.place)}: ${terminal.sanitize_visible(why)}") }
+    if r.leave { return .Switch }
+    .Status(if status == 0 { 0 } else { 1 })
+}
+
 /// Hands the work that the list asked for to the background.
 priv fn pass_errand(mut p: Picker, docker: Option<Docker>, errands: std.sync.Channel<Errand>, halt: std.sync.Atomic<bool>) needs { std.sys.Env, std.sys.Fs } {
     if std.mem.replace(mut p.errand, .None) is .Some(errand) {
@@ -337,9 +408,16 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
+/// The two kinds of server, each with its own way to connect. A `match` on this decides which
+/// screen opens.
+priv enum Target {
+    Postgres(pg.Config)
+    Redis(redis.Config)
+}
+
 /// A connection to open: how, what to call it, and whether to keep it from changing anything.
 priv struct Goal {
-    config: pg.Config
+    config: Target
     name: str
     read_only: bool
     /// SQL to put into the editor.
@@ -347,7 +425,10 @@ priv struct Goal {
 }
 
 priv fn goal_of(s: Saved) -> Result<Goal, str> needs { std.sys.Env, std.sys.Fs } {
-    match saved_config(s) { .Ok(config) => .Ok(Goal { config: config.clone(), name: s.name.clone(), read_only: s.read_only }), .Err(why) => .Err(why.clone()) }
+    if s.is_redis() {
+        return match saved_redis(s) { .Ok(config) => .Ok(Goal { config: .Redis(config.clone()), name: s.name.clone(), read_only: s.read_only }), .Err(why) => .Err(why.clone()) }
+    }
+    match saved_config(s) { .Ok(config) => .Ok(Goal { config: .Postgres(config.clone()), name: s.name.clone(), read_only: s.read_only }), .Err(why) => .Err(why.clone()) }
 }
 
 /// Finds the connection called `name`, among the saved ones and then the running containers.
@@ -415,7 +496,11 @@ priv fn work(first: Option<Goal>, list: Vec<Saved>, path: str, docker: Option<Do
         }
         next = .None
         // This line runs the whole database screen, and comes back when the user leaves it.
-        match show_screen(goal.config, goal.name, goal.read_only, goal.script, mut kept) {
+        let ended = match goal.config {
+            .Postgres(config) => show_screen(config, goal.name, goal.read_only, goal.script, mut kept),
+            .Redis(config) => show_redis(config, goal.name, goal.read_only),
+        }
+        match ended {
             .Status(code) => return code,
             .Switch => {
                 let here = goal.clone()
@@ -454,14 +539,23 @@ priv fn begin(target: str, from_env: bool) -> u8
         .Err(why) => return complain(why),
     }
     let first: Option<Goal> = .None
-    if direct {
+    if target.starts_with("redis://") || target.starts_with("rediss://") {
+        let config = redis.Config.from_url(target) catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-pg: ${redis_trouble(e)}")
+                return 2
+            }
+        }
+        if config.password.is_empty() { config.password = std.sys.Env.var("REDISCLI_AUTH") ?? "" }
+        first = .Some(Goal { config: .Redis(config), name: "", read_only: false })
+    } else if direct {
         let config = read_config(target) catch {
             e => {
                 std.sys.Stdio.eprintln("blood-pg: ${explain(e, "", std.u64.MAX)}")
                 return 2
             }
         }
-        first = .Some(Goal { config, name: "", read_only: false })
+        first = .Some(Goal { config: .Postgres(config), name: "", read_only: false })
     } else if !target.is_empty() {
         match goal_named(target, list, docker) {
             .Ok(goal) => first = .Some(goal.clone()),

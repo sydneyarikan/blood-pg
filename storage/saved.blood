@@ -19,7 +19,11 @@ pub struct Saved {
     pub env_name: str = "DB_PASSWORD"
     pub sslmode: str = "prefer"
     pub read_only: bool = false
+    /// `postgres` or `redis`. Files from before Redis was supported do not have it.
+    pub engine: str = "postgres"
 }
+
+pub fn Saved.is_redis(s: Saved) -> bool { s.engine == "redis" }
 
 @derive(std.Json)
 priv struct SavedFile { connections: Vec<Saved> }
@@ -99,8 +103,8 @@ pub fn store_saved(path: str, list: Vec<Saved>) -> Option<str> needs { std.sys.F
     }
 }
 
-/// How to connect to `s`, or why that is not possible.
-pub fn saved_config(s: Saved) -> Result<pg.Config, str> needs { std.sys.Env, std.sys.Fs } {
+/// The password for `s`: the stored one, or the one in its `.env` file.
+priv fn saved_password(s: Saved) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     let password = s.password.clone()
     if !s.env_file.is_empty() {
         let text = try { std.sys.Fs.read_text(expand_home(s.env_file))? } catch {
@@ -110,6 +114,25 @@ pub fn saved_config(s: Saved) -> Result<pg.Config, str> needs { std.sys.Env, std
         let .Some(value) = env_value(text, s.env_name) else { return .Err("${s.env_file} has no ${s.env_name}") }
         password = value.clone()
     }
+    .Ok(password)
+}
+
+/// How to connect to `s`, which is a Redis database, or why that is not possible.
+pub fn saved_redis(s: Saved) -> Result<redis.Config, str> needs { std.sys.Env, std.sys.Fs } {
+    let password = match saved_password(s) { .Ok(found) => found.clone(), .Err(why) => return .Err(why.clone()) }
+    let .Some(mode) = parse_sslmode(s.sslmode) else { return .Err("unknown SSL mode ${s.sslmode}") }
+    if s.port == 0 || s.port > 65535 { return .Err("${s.port} is not a port") }
+    let .Some(db) = (try std.num.parse_u32(s.database)).ok() else { return .Err("A Redis database is a number, not ${s.database}") }
+    .Ok(redis.Config {
+        host: s.host.clone(), port: s.port.to_u16(), username: s.user.clone(), password, db, client_name: "blood-pg", connect_timeout_ms: 5000,
+        // Redis has no way to try with and then without encryption, so `prefer` means without.
+        tls: match mode { .Disable | .Prefer => .Disable, .Require => .Require, .VerifyFull => .VerifyFull },
+    })
+}
+
+/// How to connect to `s`, or why that is not possible.
+pub fn saved_config(s: Saved) -> Result<pg.Config, str> needs { std.sys.Env, std.sys.Fs } {
+    let password = match saved_password(s) { .Ok(found) => found.clone(), .Err(why) => return .Err(why.clone()) }
     let .Some(sslmode) = parse_sslmode(s.sslmode) else { return .Err("unknown SSL mode ${s.sslmode}") }
     if s.port == 0 || s.port > 65535 { return .Err("${s.port} is not a port") }
     .Ok(pg.Config {

@@ -38,6 +38,8 @@ priv const ENV_NAME: u64 = 7
 priv const SSL: u64 = 8
 /// The read-only switch comes after the text fields.
 priv const READ_ONLY: u64 = 9
+/// And after that the switch between PostgreSQL and Redis.
+priv const ENGINE: u64 = 10
 
 /// What to do with a container, once the user has said yes.
 @derive(Copy, Eq, Show)
@@ -46,6 +48,7 @@ pub enum Wish { Start, Stop, Restart }
 pub struct Form {
     pub texts: Vec<str>
     pub read_only: bool
+    pub redis: bool = false
     pub at: u64 = 0
     /// Which connection this changes; none when it adds one.
     pub changes: Option<u64> = .None
@@ -203,7 +206,7 @@ priv fn select_named(mut p: Picker, name: str) {
 priv fn form_of(s: Saved, changes: Option<u64>) -> Form {
     Form {
         texts: [s.name.clone(), s.host.clone(), "${s.port}", s.user.clone(), s.database.clone(), s.password.clone(), s.env_file.clone(), s.env_name.clone(), s.sslmode.clone()],
-        read_only: s.read_only, changes,
+        read_only: s.read_only, redis: s.is_redis(), changes,
     }
 }
 
@@ -222,7 +225,10 @@ priv fn finish_form(f: Form, list: Vec<Saved>) -> Result<Saved, str> {
     if t[HOST].starts_with("/") { return .Err("Unix sockets are not supported; use 127.0.0.1") }
     let port = std.num.parse_u64(t[PORT]) ?? 0
     if port == 0 || port > 65535 { return .Err("Port must be between 1 and 65535") }
-    if t[USER].is_empty() { return .Err("User is missing") }
+    // Redis has a user called `default`, and its databases are numbers.
+    let number: Option<u32> = try std.num.parse_u32(t[DATABASE])
+    if f.redis && !t[DATABASE].is_empty() && number is .None { return .Err("A Redis database is a number, usually 0") }
+    if t[USER].is_empty() && !f.redis { return .Err("User is missing") }
     if !t[PASSWORD].is_empty() && !t[ENV_FILE].is_empty() { return .Err("Use either a password or an .env file") }
     if !t[ENV_FILE].is_empty() && !t[ENV_FILE].starts_with("/") && !t[ENV_FILE].starts_with("~/") {
         return .Err("Start the .env file's path with / or ~/")
@@ -230,7 +236,8 @@ priv fn finish_form(f: Form, list: Vec<Saved>) -> Result<Saved, str> {
     if parse_sslmode(t[SSL]) is .None { return .Err("SSL mode is disable, prefer, require or verify-full") }
     .Ok(Saved {
         name: t[NAME].clone(), host: t[HOST].clone(), port, user: t[USER].clone(),
-        database: if t[DATABASE].is_empty() { t[USER].clone() } else { t[DATABASE].clone() },
+        engine: if f.redis { "redis" } else { "postgres" },
+        database: if t[DATABASE].is_empty() { if f.redis { "0" } else { t[USER].clone() } } else { t[DATABASE].clone() },
         password: t[PASSWORD].clone(), env_file: t[ENV_FILE].clone(),
         env_name: if t[ENV_NAME].is_empty() { "DB_PASSWORD" } else { t[ENV_NAME].clone() },
         sslmode: t[SSL].clone(), read_only: f.read_only,
@@ -267,7 +274,8 @@ priv fn type_into(mut p: Picker, text: str) {
 
 priv fn form_key(mut p: Picker, code: u32, mods: u8) -> tui.Action {
     let .Some(f) = p.form.clone() else { return .None }
-    let count = f.texts.len() + 1
+    // Two switches come after the texts.
+    let count = f.texts.len() + 2
     p.note = ""
     if code == terminal.KEY_ESCAPE {
         p.form = .None
@@ -284,6 +292,12 @@ priv fn form_key(mut p: Picker, code: u32, mods: u8) -> tui.Action {
         f.at = (f.at + 1) % count
     } else if f.at == READ_ONLY {
         if code == ' ' { f.read_only = !f.read_only }
+    } else if f.at == ENGINE {
+        if code == ' ' {
+            f.redis = !f.redis
+            // The usual port changes along, unless someone typed another one.
+            if f.redis && f.texts[PORT] == "5432" { f.texts[PORT] = "6379" } else if !f.redis && f.texts[PORT] == "6379" { f.texts[PORT] = "5432" }
+        }
     } else if code == terminal.KEY_BACKSPACE {
         let end = f.texts[f.at].len()
         if end > 0 { f.texts[f.at] = f.texts[f.at][..f.texts[f.at].floor_char_boundary(end - 1)].clone() }
@@ -485,13 +499,15 @@ pub fn picker_event(mut p: Picker, ev: terminal.Event, raw: [u8]) -> tui.Action 
 priv fn draw_form(f: Form, mut v: tui.View<PickMsg>) {
     let th = v.theme()
     v.text(if f.changes is .None { "New connection" } else { "Change connection" }, height: .fixed(1), foreground: th.title.foreground, bold: true)
-    for i in 0..LABELS.len() + 1 {
+    for i in 0..LABELS.len() + 2 {
         let on = i == f.at
         v.indexed(i) { v =>
             v.row_keyed("f", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
-                v.text(if i == READ_ONLY { "Read-only" } else { LABELS[i] }, width: .fixed(16), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.quiet.foreground })
+                v.text(if i == READ_ONLY { "Read-only" } else if i == ENGINE { "Type" } else { LABELS[i] }, width: .fixed(16), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.quiet.foreground })
                 if i == READ_ONLY {
-                    v.text(if f.read_only { "[x] the server refuses changes" } else { "[ ] changes are allowed" }, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                    v.text(if f.read_only { if f.redis { "[x] blood-pg refuses changes" } else { "[x] the server refuses changes" } } else { "[ ] changes are allowed" }, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                } else if i == ENGINE {
+                    v.text(if f.redis { "Redis (space: PostgreSQL)" } else { "PostgreSQL (space: Redis)" }, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
                 } else {
                     let shown: str = ""
                     if i == PASSWORD { for _c in f.texts[i].chars() { shown.push("•") } } else { shown = f.texts[i].clone() }
@@ -501,6 +517,12 @@ priv fn draw_form(f: Form, mut v: tui.View<PickMsg>) {
             v.on_click(.Field(i))
         }
     }
+}
+
+/// Where a connection leads, on one line.
+priv fn place_text(s: Saved) -> str {
+    let user = if s.user.is_empty() { "" } else { "${s.user}@" }
+    if s.is_redis() { "redis://$user${s.host}:${s.port}/${s.database}" } else { "$user${s.host}:${s.port}/${s.database}" }
 }
 
 priv fn draw_saved(p: Picker, mut v: tui.View<PickMsg>) {
@@ -523,7 +545,7 @@ priv fn draw_saved(p: Picker, mut v: tui.View<PickMsg>) {
             v.row_keyed("s", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
                 v.text_untrusted(s.name, width: .fixed(label), height: .fixed(1), foreground: th.accent.foreground, bold: on)
                 let useless = match found { .Some(at) => !p.found[at].problem.is_empty(), .None => false }
-                v.text_untrusted(if useless { p.found[found ?? 0].problem.clone() } else { "${s.user}@${s.host}:${s.port}/${s.database}" }, width: .Fill, height: .fixed(1), foreground: if useless { th.faint.foreground } else { th.text.foreground }, cut: if useless { .Right } else { .Middle })
+                v.text_untrusted(if useless { p.found[found ?? 0].problem.clone() } else { place_text(s) }, width: .Fill, height: .fixed(1), foreground: if useless { th.faint.foreground } else { th.text.foreground }, cut: if useless { .Right } else { .Middle })
                 if s.name == p.back { v.text("open now", height: .fixed(1), foreground: th.warn.foreground) }
                 if s.read_only { v.text("read-only", height: .fixed(1), foreground: th.ok.foreground) }
                 if i < p.list.len() { v.text("saved", height: .fixed(1), foreground: th.quiet.foreground) }
@@ -575,7 +597,7 @@ pub fn draw_picker(mut p: Picker, mut v: tui.View<PickMsg>) {
         // The pages for snapshots and comparing are in `copies/screen.blood`.
         let special = halt_hints(p)
         let keys: Vec<tui.kit.KeyHint> = if !special.is_empty() { special } else if p.form is .Some(_) { [
-            tui.kit.KeyHint { key: "tab", label: "next field" }, tui.kit.KeyHint { key: "space", label: "switch read-only" },
+            tui.kit.KeyHint { key: "tab", label: "next field" }, tui.kit.KeyHint { key: "space", label: "switch" },
             tui.kit.KeyHint { key: "enter", label: "save" }, tui.kit.KeyHint { key: "esc", label: "back" },
         ] } else { [
             tui.kit.KeyHint { key: "enter", label: "open" }, tui.kit.KeyHint { key: "b", label: "snapshots and backups" }, tui.kit.KeyHint { key: "c", label: "compare" },

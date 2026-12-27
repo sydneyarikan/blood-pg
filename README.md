@@ -1,6 +1,6 @@
 # blood-pg
 
-A PostgreSQL client for the terminal, written in [Blood](https://blood-lang.org). It finds the databases in your Docker containers by itself.
+A PostgreSQL and Redis client for the terminal, written in [Blood](https://blood-lang.org). It finds the databases in your Docker containers by itself.
 
 ```sh
 blood build blood_pg.main -o ./blood-pg
@@ -15,7 +15,7 @@ PGPASSWORD=secret blood-pg postgres://me@127.0.0.1:5432/shop
 
 The list shows, next to the connections you saved:
 
-- running PostgreSQL containers,
+- running PostgreSQL and Redis containers (also Valkey, KeyDB and Dragonfly),
 - stopped ones, and
 - PostgreSQL services in the compose files of your home directory, even if they were never started.
 
@@ -39,6 +39,20 @@ Press `b` on a database in the list.
 A restore replaces **everything** in the database. The new contents are complete before the old ones go, so if it fails or you stop it with `Esc`, nothing has changed. Programs that use the database are disconnected for a moment at the end. Owner, settings and rights of the database stay as they are.
 
 Snapshots take up as much room on the server as the database itself. Backups need a database in a container, and roles are not part of them. Subscriptions and other things outside the database are not copied either.
+
+## Redis
+
+A Redis database opens on a screen of its own: keys on the left, the value of the selected one on the right.
+
+- `/` searches: `user` finds it anywhere in a key, and `user:*` is a pattern.
+- `:` runs any command, such as `HGETALL cart:1`. `↑` brings back earlier ones, and `Ctrl-C` ends one that waits.
+- `e` changes the value: it puts the exact command in the line, for you to edit and run.
+- `d` deletes the key, or on the right one element. `t` sets how long the key lives.
+- `c` copies, `i` shows facts about the server, and `F1` lists all keys.
+
+Keys are read in small steps with `SCAN`, so a busy server is not held up. Of a long list, hash or set you see the first 1000 elements, and of a long text the first 256 kB.
+
+Redis itself has no read-only connections. With `w`, blood-pg asks the server about each command and refuses all that are not marked as reading. `SUBSCRIBE`, `MONITOR` and `MULTI` do not work here, and commands such as `FLUSHALL` ask first. Snapshots, backups and comparing are for PostgreSQL only. The password is read from `--requirepass` or `REDIS_PASSWORD`; other ways need a saved connection. Its own address or `redis://HOST:PORT/NUMBER` works too, with the password in `REDISCLI_AUTH`.
 
 ## Comparing two databases
 
@@ -84,6 +98,7 @@ If `PGHOST`, `PGUSER` or `PGDATABASE` is set, `blood-pg` connects there instead 
 |---|---|
 | `connect/` | the list of connections, and finding containers and compose files |
 | `copies/` | snapshots, backups, restoring, and comparing two databases |
+| `redis_db/` | the Redis screen, and talking to Redis |
 | `server/` | talking to PostgreSQL in the background, understanding SQL text, and reading what a database contains |
 | `screen/` | the state of the main screen, its keys, panels, completion and drawing. It never touches the network, so tests need no server |
 | `results/` | what can be done with a result: sorting, copying, changing, CSV, JSON, plans, charts and the map |

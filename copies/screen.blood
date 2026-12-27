@@ -64,6 +64,12 @@ pub fn Picker.place(p: Picker, row: u64) -> Option<Place> {
 
 /// Whether a row is a database that runs, as far as is known. If not, it says so.
 priv fn runs(mut p: Picker, row: u64) -> bool {
+    if p.target(row) is .Some(s) {
+        if s.is_redis() {
+            tell(mut p, "Snapshots, backups and comparing are for PostgreSQL only.", true)
+            return false
+        }
+    }
     if p.found_at(row) is .Some(i) {
         if !(p.found[i].state is .Running) || (!p.found[i].problem.is_empty() && row >= p.list.len()) {
             tell(mut p, "${p.found[i].name} is not running. Open it with Enter to start it first.", true)

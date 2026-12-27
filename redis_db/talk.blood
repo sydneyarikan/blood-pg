@@ -1,0 +1,466 @@
+/// Talks to Redis. Like `server/db.blood` this runs as a background task: the screen sends a
+/// [[RedisJob]], and what comes back is a [[RedisMsg]].
+///
+/// `redis` is the driver, a package that comes with Blood. Its `Client` is `linear`: it must be
+/// closed exactly once, and the compiler refuses a path on which that is forgotten.
+namespace blood_pg
+
+/// Keys and elements read at a time.
+pub const KEY_PAGE: u64 = 300
+priv const MOST_CELLS: u64 = 1000
+/// The most bytes of one text that are read, a quarter of a megabyte.
+priv const MOST_BYTES: i64 = 262_144
+
+pub enum RedisJob {
+    /// Look for keys, going on at `from`, until there are about `want` more.
+    Scan { pattern: str, from: u64, want: u64 }
+    /// Read the value of a key.
+    Look(Vec<u8>)
+    /// Run a command. When it is `quiet`, it changes the value on screen and needs no answer there.
+    Say { words: Vec<Vec<u8>>, quiet: bool }
+}
+
+pub struct KeyRow { pub key: Vec<u8>, pub label: str, pub kind: str }
+
+/// One element of a value: a field of a hash, an entry of a list and so on.
+@derive(Eq)
+pub struct Cell {
+    /// The field, position or score.
+    pub name: str
+    pub text: str
+    /// The same two as bytes, for commands that change them.
+    pub id: Vec<u8>
+    pub raw: Vec<u8>
+}
+
+/// What the right side of the screen shows: the value of a key, or an answer.
+@derive(Eq)
+pub struct Shown {
+    pub title: str
+    /// Redis' name for the type, or empty for an answer.
+    pub kind: str = ""
+    /// Its size and how long it lives.
+    pub facts: str = ""
+    pub names: str = ""
+    pub texts: str = ""
+    pub cells: Vec<Cell> = []
+    /// Whether not everything is here, so that changing it could lose the rest.
+    pub cut: bool = false
+    /// Milliseconds it still lives, or less than 0.
+    pub life: i64 = -1
+}
+
+pub enum RedisMsg {
+    Ready { version: str, id: i64 }
+    /// `next` is where to go on looking, or 0 at the end. `fresh` says that these are the first.
+    Keys { list: Vec<KeyRow>, next: u64, fresh: bool, total: i64 }
+    Value(Shown)
+    /// `writes` tells whether keys may have changed, and `db` which database is selected now.
+    Answer { shown: Shown, quiet: bool, writes: bool, db: u32 }
+    Failed(str)
+    Idle
+    Unblocked(Option<str>)
+    Fatal(str)
+    PickKey(u64)
+    PickCell(u64)
+}
+
+/// What went wrong, as a sentence.
+pub fn redis_trouble(e: redis.Error) -> str {
+    match e {
+        .Server(s) => if s.raw.starts_with("NOAUTH") { "this server needs a password. Add one to the connection, or save the found one first (s)" } else { s.raw.clone() },
+        .Config(why) | .Io(why) | .Auth(why) | .Tls(why) | .Unsupported(why) => why.clone(),
+        .Timeout(why) => "no answer in time: $why",
+        .BufferLimit(why) => "the answer is too large to show: $why",
+        .Protocol(.UnexpectedEof) => "the server closed the connection",
+        .Protocol(_) => "the answer was not understood. Is this a Redis server?",
+        .TypeMismatch { expected, got } => "expected $expected and got $got",
+        .Closed => "the connection is closed",
+    }
+}
+
+/// Sends one command and waits for the answer.
+priv fn call(mut c: redis.Client, words: Vec<Vec<u8>>) -> redis.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let args: Vec<redis.Arg> = []
+    for w in words { args.push(.Bytes(w.clone())) }
+    c.cmd(args)?.unwrap_attributed()
+}
+
+/// An answer that is a list, whichever kind of list the server chose.
+priv fn parts_of(move v: redis.Value) -> Vec<redis.Value> {
+    match move v {
+        .Array(all) => all,
+        .Set(all) => all,
+        .Push(all) => all,
+        // A map becomes key, value, key, value, as older servers send it.
+        .Map(all) => {
+            let out: Vec<redis.Value> = []
+            for e in move all {
+                let redis.MapEntry { key, value } = move e
+                out.push(move key)
+                out.push(move value)
+            }
+            out
+        },
+        .Null => [],
+        other => {
+            let one: Vec<redis.Value> = []
+            one.push(move other)
+            one
+        },
+    }
+}
+
+/// A single answer as bytes.
+priv fn raw_of(v: redis.Value) -> Vec<u8> {
+    match v {
+        .Bulk(bytes) => bytes.clone(),
+        .SimpleString(text) | .BigNumber(text) => word(text),
+        .Int(n) => word("$n"),
+        // Without the `.0` that whole numbers would get, as Redis itself writes scores.
+        .Double(x) => { let text = "$x"; word(if text.ends_with(".0") { text[..text.len() - 2].clone() } else { text }) },
+        .Bool(yes) => word(if yes { "true" } else { "false" }),
+        .Verbatim(text) => text.to_data_vec(),
+        .SimpleError(e) | .BulkError(e) => word(e.raw),
+        _ => [],
+    }
+}
+
+priv fn number_of(v: redis.Value) -> i64 { match v { .Int(n) => n, _ => std.num.parse_i64(bytes_text(raw_of(v))) ?? 0 } }
+
+/// Turns an answer of any shape into lines. A list inside a list gets names such as `2.1`.
+pub fn answer_cells(v: redis.Value, name: str, mut out: Vec<Cell>) {
+    match v {
+        .Array(all) | .Set(all) | .Push(all) => {
+            if all.is_empty() { out.push(Cell { name: name.clone(), text: "(empty)", id: [], raw: [] }) }
+            // This function calls itself for each part.
+            for i in 0..all.len() { answer_cells(all[i], if name.is_empty() { "${i + 1}" } else { "$name.${i + 1}" }, mut out) }
+        },
+        .Map(all) => {
+            if all.is_empty() { out.push(Cell { name: name.clone(), text: "(empty)", id: [], raw: [] }) }
+            for e in all {
+                let key = bytes_text(raw_of(e.key))
+                answer_cells(e.value, if name.is_empty() { key } else { "$name.$key" }, mut out)
+            }
+        },
+        .Attributed(all) => for a in all { answer_cells(a.value, name, mut out) },
+        .Null => out.push(Cell { name: name.clone(), text: "(nil)", id: [], raw: [] }),
+        other => {
+            let raw = raw_of(other)
+            out.push(Cell { name: name.clone(), text: bytes_text(raw), id: [], raw })
+        },
+    }
+}
+
+/// Looks for keys. `SCAN` goes through all keys in small steps, so other programs hardly notice,
+/// unlike `KEYS`, which would block the server until it is done.
+priv fn scan_keys(mut c: redis.Client, pattern: str, from: u64, want: u64, stop: std.sync.Atomic<bool>) -> RedisMsg
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error }
+{
+    let cursor = from
+    let keys: Vec<Vec<u8>> = []
+    let started = std.perf.now_ns()
+    while true {
+        let ask: Vec<Vec<u8>> = [word("SCAN"), word("$cursor"), word("COUNT"), word("1000")]
+        if !pattern.is_empty() {
+            ask.push(word("MATCH"))
+            ask.push(word(pattern))
+        }
+        let answer = parts_of(call(mut c, ask)?)
+        if answer.len() != 2 { fail redis.Error.TypeMismatch { expected: "two parts", got: "${answer.len()}" } }
+        cursor = std.num.parse_u64(bytes_text(raw_of(answer[0]))) ?? 0
+        for k in parts_of(answer[1].clone()) { keys.push(raw_of(k)) }
+        // A rare pattern can take many steps, so what is found is shown after two seconds.
+        if cursor == 0 || keys.len() >= want || stop.load(.Acquire) || std.perf.now_ns() - started > 2_000_000_000 { break }
+    }
+    // A pipeline sends many questions at once, which is much faster than one after the other.
+    let pipe = redis.Pipeline.new()
+    for k in keys { pipe.cmd([redis.Arg.Str("TYPE"), redis.Arg.Bytes(k.clone())]) }
+    let kinds: Vec<str> = []
+    if keys.is_empty() { redis.Pipeline.discard(move pipe) } else {
+        for kind in c.exec_pipeline(move pipe)? { kinds.push(match kind { .Ok(v) => bytes_text(raw_of(v)), .Err(_) => "?" }) }
+    }
+    let list: Vec<KeyRow> = []
+    for i in 0..keys.len() {
+        // It may have expired since.
+        if kinds[i] == "none" { continue }
+        list.push(KeyRow { key: keys[i].clone(), label: bytes_text(keys[i]), kind: kinds[i].clone() })
+    }
+    let total = number_of(call(mut c, [word("DBSIZE")])?)
+    .Keys { list, next: cursor, fresh: from == 0, total }
+}
+
+/// Reads a hash or set step by step, and stops when there is enough to show.
+priv fn scan_inside(mut c: redis.Client, command: str, key: Vec<u8>, width: u64) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let out: Vec<Vec<u8>> = []
+    // The same element can come twice while the server reorganises it.
+    let seen: Set<str> = Set.new()
+    let cursor: u64 = 0
+    while true {
+        let answer = parts_of(call(mut c, [word(command), key.clone(), word("$cursor"), word("COUNT"), word("1000")])?)
+        if answer.len() != 2 { return out }
+        cursor = std.num.parse_u64(bytes_text(raw_of(answer[0]))) ?? 0
+        let some = parts_of(answer[1].clone())
+        let i: u64 = 0
+        while i + width <= some.len() {
+            let first = raw_of(some[i])
+            if seen.insert(quote_word(first)) { for w in 0..width { out.push(raw_of(some[i + w])) } }
+            i += width
+        }
+        if cursor == 0 || out.len() >= MOST_CELLS * width { return out }
+    }
+    out
+}
+
+/// Cells from `raw`, in which name and value take turns.
+priv fn paired(raw: Vec<Vec<u8>>) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let i: u64 = 0
+    while i + 1 < raw.len() && out.len() < MOST_CELLS {
+        let id = raw[i].clone()
+        let value = raw[i + 1].clone()
+        out.push(Cell { name: bytes_text(id), text: bytes_text(value), id, raw: value })
+        i += 2
+    }
+    out
+}
+
+/// Reads the value of `key`, whatever its type.
+priv fn look_at(mut c: redis.Client, key: Vec<u8>) -> Shown needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let kind = bytes_text(raw_of(call(mut c, [word("TYPE"), key.clone()])?))
+    let out = Shown { title: bytes_text(key), kind: kind.clone() }
+    if kind == "none" {
+        out.facts = "it is gone: deleted or expired"
+        return out
+    }
+    out.life = number_of(call(mut c, [word("PTTL"), key.clone()])?)
+    let count: i64 = 0
+    let what = "elements"
+    if kind == "string" {
+        count = number_of(call(mut c, [word("STRLEN"), key.clone()])?)
+        what = if count == 1 { "byte" } else { "bytes" }
+        let raw = raw_of(call(mut c, [word("GETRANGE"), key.clone(), word("0"), word("${MOST_BYTES - 1}")])?)
+        out.cut = count > MOST_BYTES
+        out.cells.push(Cell { name: "", text: bytes_text(raw), id: [], raw })
+    } else if kind == "hash" {
+        count = number_of(call(mut c, [word("HLEN"), key.clone()])?)
+        what = if count == 1 { "field" } else { "fields" }
+        out.names = "field"
+        out.texts = "value"
+        out.cells = paired(scan_inside(mut c, "HSCAN", key, 2)?)
+        // Redis keeps no order in a hash, so the alphabet is the most useful one.
+        out.cells.sort_by { x, y => x.name.cmp(y.name) }
+    } else if kind == "list" {
+        count = number_of(call(mut c, [word("LLEN"), key.clone()])?)
+        out.names = "position"
+        out.texts = "element"
+        let all = parts_of(call(mut c, [word("LRANGE"), key.clone(), word("0"), word("${MOST_CELLS - 1}")])?)
+        for i in 0..all.len() {
+            let raw = raw_of(all[i])
+            out.cells.push(Cell { name: "$i", text: bytes_text(raw), id: word("$i"), raw })
+        }
+    } else if kind == "set" {
+        count = number_of(call(mut c, [word("SCARD"), key.clone()])?)
+        out.texts = "member"
+        for raw in scan_inside(mut c, "SSCAN", key, 1)? { out.cells.push(Cell { name: "", text: bytes_text(raw), id: raw.clone(), raw: raw.clone() }) }
+        out.cells.sort_by { x, y => x.text.cmp(y.text) }
+        if out.cells.len() > MOST_CELLS { out.cells = out.cells.slice(0, MOST_CELLS) }
+    } else if kind == "zset" {
+        count = number_of(call(mut c, [word("ZCARD"), key.clone()])?)
+        out.names = "score"
+        out.texts = "member"
+        // Newer servers send pairs, older ones one long list. Both become the long list.
+        let flat: Vec<Vec<u8>> = []
+        for v in parts_of(call(mut c, [word("ZRANGE"), key.clone(), word("0"), word("${MOST_CELLS - 1}"), word("WITHSCORES")])?) {
+            if v is .Array(pair) { for x in pair { flat.push(raw_of(x)) } } else { flat.push(raw_of(v)) }
+        }
+        // Redis sends the member first. Here the score stands in front, because it gives the order.
+        for x in paired(flat) { out.cells.push(Cell { name: x.text.clone(), text: x.name.clone(), id: x.id.clone(), raw: x.raw.clone() }) }
+    } else if kind == "stream" {
+        count = number_of(call(mut c, [word("XLEN"), key.clone()])?)
+        what = if count == 1 { "entry" } else { "entries, newest first" }
+        out.names = "id"
+        out.texts = "fields"
+        for v in parts_of(call(mut c, [word("XREVRANGE"), key.clone(), word("+"), word("-"), word("COUNT"), word("$MOST_CELLS")])?) {
+            let entry = parts_of(v.clone())
+            if entry.len() != 2 { continue }
+            let fields: Vec<str> = []
+            for f in paired(flat_of(entry[1])) { fields.push("${quote_word(f.id)}: ${quote_word(f.raw)}") }
+            let id = raw_of(entry[0])
+            let text = std.text.join(fields, "  ")
+            out.cells.push(Cell { name: bytes_text(id), text: text.clone(), id, raw: word(text) })
+        }
+    } else if kind == "ReJSON-RL" {
+        let raw = raw_of(call(mut c, [word("JSON.GET"), key.clone()])?)
+        out.cells.push(Cell { name: "", text: bytes_text(raw), id: [], raw })
+        out.facts = "JSON"
+    } else {
+        out.facts = "a type that only its own commands can read"
+    }
+    if out.facts.is_empty() { out.facts = "$count ${if count == 1 && what == "elements" { "element" } else { what }}" }
+    if kind != "string" && count > out.cells.len().to_i64() && !out.cells.is_empty() {
+        out.cut = true
+        out.facts = "${out.cells.len()} of ${out.facts}"
+    }
+    if out.life >= 0 { out.facts = "${out.facts} · ${life_told(out.life)}" }
+    out
+}
+
+priv fn flat_of(v: redis.Value) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for x in parts_of(v.clone()) { out.push(raw_of(x)) }
+    out
+}
+
+/// What the server says about a command.
+@derive(Copy, Eq, Show)
+priv enum Effect { Reads, Writes, Other }
+
+/// Asks the server itself whether a command writes, so that this also knows about commands of
+/// newer versions and modules.
+priv fn effect_of(mut c: redis.Client, words: Vec<Vec<u8>>) -> Effect needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let about = parts_of(call(mut c, [word("COMMAND"), word("INFO"), words[0].clone()])?)
+    if about.is_empty() { return .Other }
+    let facts = parts_of(about[0].clone())
+    if facts.len() < 3 { return .Other }
+    let out: Effect = .Other
+    for flag in flat_of(facts[2]) {
+        let name = bytes_text(flag)
+        if name == "write" { return .Writes }
+        if name == "readonly" { out = .Reads }
+    }
+    out
+}
+
+/// Runs what the user typed.
+priv fn say_words(mut c: redis.Client, words: Vec<Vec<u8>>, quiet: bool, read_only: bool, mut db: u32) -> RedisMsg needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let looks = only_looks(words)
+    let effect: Effect = .Reads
+    if !looks {
+        // Without the right to ask, a read-only connection has to refuse.
+        effect = try { effect_of(mut c, words)? } catch { redis.Error.Server(_) => .Other, e => fail e }
+        if read_only && !(effect is .Reads) { return .Failed("This connection is read-only, and ${upper_word(words, 0)} is not known to only read. Switch that off in the list of connections (F9, then w).") }
+    }
+    let answer = call(mut c, words)?
+    if upper_word(words, 0) == "SELECT" { db = std.num.parse_u32(bytes_text(words[1])) ?? db }
+    let cells: Vec<Cell> = []
+    answer_cells(answer, "", mut cells)
+    .Answer { shown: Shown { title: command_text(words), cells }, quiet, writes: !looks && !(effect is .Reads), db }
+}
+
+priv fn redis_job(mut c: redis.Client, job: RedisJob, read_only: bool, mut db: u32, stop: std.sync.Atomic<bool>) -> RedisMsg needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        match job {
+            .Scan { pattern, from, want } => scan_keys(mut c, pattern, from, want, stop)?,
+            .Look(key) => RedisMsg.Value(look_at(mut c, key)?),
+            .Say { words, quiet } => say_words(mut c, words, quiet, read_only, mut db)?,
+        }
+    } catch { e => RedisMsg.Failed(redis_trouble(e)) }
+}
+
+/// Connects, with the newer protocol if the server knows it (since Redis 6), else the older one.
+pub fn redis_connect(config: redis.Config) -> redis.Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error }
+{
+    redis.Client.connect(config) catch {
+        redis.Error.Server(why) => {
+            if why.is_auth() || why.is_loading() || config.protocol is .Resp2 { fail redis.Error.Server(why.clone()) }
+            let older = config.clone()
+            older.protocol = .Resp2
+            redis.Client.connect(older)?
+        },
+        e => fail e,
+    }
+}
+
+/// The server's version and its number for this connection. Servers older than Redis 6 do not tell
+/// them when connecting, so they are asked; what they do not know either stays empty.
+priv fn who_answers(mut c: redis.Client) -> (str, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let version = c.server_version()
+    let id = c.client_id()
+    try {
+        if version.is_empty() {
+            for line in bytes_text(raw_of(call(mut c, [word("INFO"), word("server")])?)).lines() { if line.starts_with("redis_version:") { version = line[14..].clone().trim() } }
+        }
+        if id <= 0 { id = number_of(call(mut c, [word("CLIENT"), word("ID")])?) }
+    } catch { redis.Error.Server(_) => {}, _ => {} }
+    (version, id)
+}
+
+/// Runs jobs, connecting first and again whenever the connection was lost, until `jobs` closes.
+/// It works like `serve` in `server/db.blood`.
+pub fn serve_redis(config: redis.Config, read_only: bool, jobs: std.sync.Channel<RedisJob>, stop: std.sync.Atomic<bool>, news: std.sync.Channel<RedisMsg>, waker: terminal.Waker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys }
+{
+    let own = config.clone()
+    let first = true
+    let waiting: Option<RedisJob> = .None
+    while true {
+        let c = redis_connect(own) catch {
+            e => {
+                let why = redis_trouble(e)
+                if first {
+                    let _ = news.send(.Fatal(why))
+                    let _ = waker.wake()
+                    return
+                }
+                let _ = news.send(.Failed("Cannot reconnect: $why"))
+                let _ = news.send(.Idle)
+                let _ = waker.wake()
+                waiting = (try jobs.recv()).ok()
+                if waiting is .None { return }
+                continue
+            }
+        }
+        first = false
+        let (version, id) = who_answers(mut c)
+        let _ = news.send(.Ready { version, id })
+        let _ = waker.wake()
+        let open = true
+        while !c.is_closed() {
+            let next = std.mem.replace(mut waiting, .None)
+            if next is .None { next = (try jobs.recv()).ok() }
+            let .Some(job) = next else {
+                open = false
+                break
+            }
+            // `own.db` follows a SELECT, so that a new connection continues in the same database.
+            let outcome = redis_job(mut c, job, read_only, mut own.db, stop)
+            if c.is_closed() { if outcome is .Failed(why) { outcome = .Failed("$why. The connection was lost; the next command opens a new one.") } }
+            let _ = news.send(move outcome)
+            let _ = news.send(.Idle)
+            let _ = waker.wake()
+        }
+        c.close()
+        if !open { return }
+        waiting = (try jobs.recv()).ok()
+        if waiting is .None { return }
+    }
+}
+
+/// Ends commands that wait, such as `BLPOP`, from a second connection, because the first is busy.
+pub fn serve_unblocks(config: redis.Config, asks: std.sync.Channel<i64>, news: std.sync.Channel<RedisMsg>, waker: terminal.Waker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys }
+{
+    while (try asks.recv()).ok() is .Some(id) {
+        let problem: Option<str> = try {
+            let c = redis_connect(config)?
+            defer c.close()
+            let _ = call(mut c, [word("CLIENT"), word("UNBLOCK"), word("$id")])?
+            .None
+        } catch { e => Option.Some(redis_trouble(e)) }
+        if news.send(.Unblocked(problem)).is_err() { return }
+        let _ = waker.wake()
+    }
+}
+
+/// The databases of this server that hold keys, from its answer to `INFO keyspace`.
+pub fn filled_databases(info: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for line in info.lines() {
+        if !line.starts_with("db") { continue }
+        let colon = line.find(":") ?? 2
+        if (try std.num.parse_u64(line[2..colon].clone())).ok() is .Some(n) { out.push(n) }
+    }
+    out
+}

@@ -1,0 +1,681 @@
+/// The screen for a Redis database: its keys on the left, the value of the selected one on the
+/// right, and a line for commands at the bottom.
+///
+/// It is built like the screen for PostgreSQL (see `screen/app.blood`), only smaller:
+/// [[RedisApp]] is the state, [[redis_event]] takes keys, [[redis_update]] takes messages from the
+/// background, and [[draw_redis]] shows it. Work goes into `jobs`, which `main.blood` passes on.
+namespace blood_pg
+
+@derive(Copy, Eq, Show)
+pub enum RedisPane { Keys, Value }
+
+/// What the line at the bottom is being typed for.
+@derive(Copy, Eq, Show)
+pub enum RedisAsk {
+    /// Any command.
+    Command
+    /// A command that was prepared to change the value on screen.
+    Edit
+    /// Which keys to show.
+    Search
+    /// How many seconds the key should live.
+    Expiry
+}
+
+pub struct RedisApp {
+    pub place: str
+    /// For the history, without the password.
+    pub address: str = ""
+    pub read_only: bool = false
+    pub version: str = ""
+    /// Redis' number for our connection, to cancel a command that waits.
+    pub id: i64 = 0
+    pub db: u32 = 0
+    pub pane: RedisPane = .Keys
+    pub keys: Vec<KeyRow> = []
+    /// The same keys, to leave out those that `SCAN` reports twice.
+    pub known: Set<str> = Set.new()
+    pub key_table: tui.kit.TableState = tui.kit.TableState {}
+    /// Where to go on looking for more keys, or 0 when all are here.
+    pub next: u64 = 0
+    pub total: i64 = 0
+    pub typed: str = ""
+    pub shown: Option<Shown> = .None
+    /// The key whose value was asked for last. When another one is selected, that is read next.
+    pub viewing: Option<Vec<u8>> = .None
+    /// An answer is on screen instead of a value, and stays until the user moves on.
+    pub answering: bool = false
+    pub cell_table: tui.kit.TableState = tui.kit.TableState {}
+    /// One element is shown on its own, from line `top` on.
+    pub whole: bool = false
+    pub top: u64 = 0
+    /// The text on screen, cut into lines. It is kept, because cutting a long one takes a moment.
+    pub lines: Vec<str> = []
+    pub lines_width: u64 = 0
+    pub ask: Option<RedisAsk> = .None
+    pub line: tui.TextInputState = tui.TextInputState.single_line()
+    pub confirm: Option<(str, Vec<Vec<u8>>, bool)> = .None
+    /// Commands typed before, the latest last, and which one the arrow keys went back to.
+    pub past: Vec<str> = []
+    pub recalled: Option<u64> = .None
+    pub unsaved: Vec<str> = []
+    /// How many jobs are not done yet, since when, and whether a command of the user is one.
+    pub pending: u64 = 0
+    /// Whether the server has told its keys yet.
+    pub ready: bool = false
+    pub started_ns: u64 = 0
+    pub saying: bool = false
+    pub cancel: bool = false
+    pub note: str = "Connecting…"
+    pub failed: bool = false
+    pub fatal: Option<str> = .None
+    pub leave: bool = false
+    pub copied: Option<(str, str)> = .None
+    pub jobs: Vec<RedisJob> = []
+    pub now_ns: u64 = 0
+    pub rows: u64 = 1
+}
+
+priv fn inform(mut r: RedisApp, note: str, failed: bool) {
+    r.note = note.clone()
+    r.failed = failed
+}
+
+priv fn order(mut r: RedisApp, move job: RedisJob) {
+    if r.pending == 0 { r.started_ns = r.now_ns }
+    r.pending += 1
+    r.jobs.push(move job)
+}
+
+/// Reads the keys from the start, at least as many as are on screen now.
+priv fn rescan(mut r: RedisApp) {
+    let want = std.num.max(KEY_PAGE, r.keys.len())
+    let pattern = key_pattern(r.typed)
+    order(mut r, .Scan { pattern, from: 0, want })
+}
+
+priv fn selected_key(r: RedisApp) -> Option<Vec<u8>> { if r.key_table.selected < r.keys.len() { .Some(r.keys[r.key_table.selected].key.clone()) } else { .None } }
+
+/// Reads the value of the selected key, once nothing else is going on. Holding an arrow key down
+/// therefore reads only some of the keys on the way, and the last one.
+priv fn keep_up(mut r: RedisApp) {
+    if r.pending > 0 || r.answering { return }
+    let .Some(key) = selected_key(r) else {
+        r.shown = .None
+        return
+    }
+    if r.viewing == .Some(key.clone()) { return }
+    r.viewing = .Some(key.clone())
+    order(mut r, .Look(key))
+}
+
+/// Puts something new on the right side.
+priv fn show_there(mut r: RedisApp, move s: Shown) {
+    // The same key again, for example after a change: stay on the same line.
+    let same = match r.shown { .Some(old) => old.title == s.title && old.kind == s.kind, .None => false }
+    if !same {
+        r.cell_table = tui.kit.TableState {}
+        r.whole = false
+        r.top = 0
+    }
+    r.cell_table.clamp(s.cells.len(), r.rows)
+    r.shown = .Some(move s)
+    r.lines_width = 0
+}
+
+/// Whether the right side is one text, and not a list to choose from.
+pub fn Shown.plain(s: Shown) -> bool { s.cells.len() == 1 && s.cells[0].name.is_empty() && s.names.is_empty() && s.kind != "set" }
+
+/// JSON on several lines, and any other text as it is.
+priv fn laid_out(text: str) -> str {
+    let start = text.trim()
+    if !start.starts_with("{") && !start.starts_with("[") { return text.clone() }
+    try { std.json.format_pretty(text)? } catch { std.json.Bad { .. } => text.clone() }
+}
+
+pub fn redis_update(mut r: RedisApp, move msg: RedisMsg) -> tui.Action {
+    match move msg {
+        .Ready { version, id } => {
+            r.version = version
+            r.id = id
+            if r.note == "Connecting…" { inform(mut r, "Connected. Choose a key, or press : to type a command.", false) }
+            rescan(mut r)
+        },
+        .Keys { list, next, fresh, total } => {
+            let before = selected_key(r)
+            if fresh {
+                r.keys = []
+                r.known = Set.new()
+                if !r.answering { r.viewing = .None }
+            }
+            for k in move list { if r.known.insert(quote_word(k.key)) { r.keys.push(move k) } }
+            r.keys.sort_by { x, y => x.label.cmp(y.label) }
+            r.next = next
+            r.total = total
+            r.ready = true
+            // New keys can come before the selected one, so look where it went.
+            for i in 0..r.keys.len() { if before == .Some(r.keys[i].key.clone()) { r.key_table.select(i, r.keys.len(), r.rows) } }
+            r.key_table.clamp(r.keys.len(), r.rows)
+        },
+        .Value(s) => if !r.answering { show_there(mut r, move s) },
+        .Answer { shown, quiet, writes, db } => {
+            let moved = db != r.db
+            r.db = db
+            if quiet {
+                let answer = if shown.cells.is_empty() { "Done" } else { shown.cells[0].text.clone() }
+                // HSET and ZADD count only what is new, so for a change they answer 0.
+                let counts_new = shown.title.starts_with("HSET ") || shown.title.starts_with("ZADD ")
+                inform(mut r, if answer == "OK" || answer == "1" || (answer == "0" && counts_new) { "Done" } else if answer == "0" { "Nothing changed: it is gone, or it was like that already" } else { answer }, false)
+                r.viewing = .None
+            } else {
+                inform(mut r, "", false)
+                r.answering = true
+                r.pane = .Value
+                show_there(mut r, move shown)
+            }
+            if moved {
+                r.keys = []
+                r.key_table = tui.kit.TableState {}
+                r.viewing = .None
+            }
+            if writes || moved { rescan(mut r) }
+        },
+        .Failed(why) => inform(mut r, why, true),
+        .Idle => {
+            if r.pending > 0 { r.pending -= 1 }
+            if r.pending == 0 { r.saying = false }
+            r.started_ns = r.now_ns
+        },
+        .Unblocked(problem) => if problem is .Some(why) { inform(mut r, "Cannot cancel: $why", true) },
+        .Fatal(why) => {
+            r.fatal = .Some(why)
+            return .Quit
+        },
+        .PickKey(row) => {
+            r.pane = .Keys
+            r.answering = false
+            r.key_table.select(row, r.keys.len(), r.rows)
+        },
+        .PickCell(row) => {
+            let again = r.pane is .Value && r.cell_table.selected == row
+            r.pane = .Value
+            if r.shown is .Some(s) { r.cell_table.select(row, s.cells.len(), r.rows) }
+            if again { open_whole(mut r) }
+        },
+    }
+    keep_up(mut r)
+    .Redraw
+}
+
+priv fn open_whole(mut r: RedisApp) {
+    r.whole = true
+    r.top = 0
+    r.lines_width = 0
+}
+
+/// Opens the line at the bottom with `text` in it.
+priv fn begin_line(mut r: RedisApp, ask: RedisAsk, text: str) {
+    r.ask = .Some(ask)
+    r.line = tui.TextInputState.single_line()
+    let _ = r.line.insert(text)
+    r.recalled = .None
+}
+
+/// Runs a command, after asking when it is a dangerous one.
+priv fn run_words(mut r: RedisApp, words: Vec<Vec<u8>>, quiet: bool) {
+    if refused(words) is .Some(why) {
+        inform(mut r, "$why.", true)
+        return
+    }
+    if r.saying {
+        inform(mut r, "A command is still running. Ctrl-C ends one that waits.", true)
+        return
+    }
+    if drastic(words, r.db) is .Some(question) {
+        r.confirm = .Some((question.clone(), words.clone(), quiet))
+        return
+    }
+    send_words(mut r, words, quiet)
+}
+
+priv fn send_words(mut r: RedisApp, words: Vec<Vec<u8>>, quiet: bool) {
+    inform(mut r, "", false)
+    r.saying = true
+    order(mut r, .Say { words: words.clone(), quiet })
+}
+
+/// Whether the connection may change something. If not, it says so.
+priv fn may_change(mut r: RedisApp) -> bool {
+    if r.read_only { inform(mut r, "This connection is read-only. Switch that off in the list of connections (F9, then w).", true) }
+    !r.read_only
+}
+
+/// The command that changes the selected part of a value, ready to be edited, or why there is none.
+/// The user sees exactly what will run.
+pub fn edit_line_for(s: Shown, key: Vec<u8>, row: u64) -> Result<str, str> {
+    let name = quote_word(key)
+    if s.kind == "stream" { return .Ok("XADD $name * ") }
+    if s.kind == "set" { return .Ok("SADD $name ") }
+    if row >= s.cells.len() { return .Err("There is nothing to change") }
+    let id = quote_word(s.cells[row].id)
+    let raw = quote_word(s.cells[row].raw)
+    if s.kind == "string" {
+        if s.cut { return .Err("This value is too long to change here") }
+        // Without KEEPTTL, SET would make the key live forever.
+        return .Ok("SET $name $raw${if s.life >= 0 { " KEEPTTL" } else { "" }}")
+    }
+    if s.kind == "hash" { return .Ok("HSET $name $id $raw") }
+    if s.kind == "list" { return .Ok("LSET $name $id $raw") }
+    if s.kind == "zset" { return .Ok("ZADD $name $raw $id") }
+    if s.kind == "ReJSON-RL" { return .Ok("JSON.SET $name $$ $raw") }
+    .Err("Only its own commands can change this type. Press : to type one")
+}
+
+/// The command that removes the selected element, and a question to ask first.
+pub fn remove_words(s: Shown, key: Vec<u8>, row: u64) -> Result<(str, Vec<Vec<u8>>), str> {
+    if row >= s.cells.len() { return .Err("There is nothing to delete") }
+    let command = if s.kind == "hash" { "HDEL" } else if s.kind == "set" { "SREM" } else if s.kind == "zset" { "ZREM" } else if s.kind == "stream" { "XDEL" } else { "" }
+    if command.is_empty() { return .Err(if s.kind == "list" { "Redis removes list elements by value, not by position. Press : and use LREM" } else { "Go to the list of keys to delete the whole key" }) }
+    let c = s.cells[row].clone()
+    // In a sorted set the member is what is removed, and its score is only shown beside it.
+    let id = c.id.clone()
+    .Ok(("Delete ${one_line(if c.name.is_empty() || s.kind == "zset" { bytes_text(id) } else { c.name.clone() })} from ${s.title}?", [word(command), key.clone(), id]))
+}
+
+/// Takes the line at the bottom, once Enter was pressed.
+priv fn finish_line(mut r: RedisApp, ask: RedisAsk) {
+    let text = r.line.text().trim()
+    r.ask = .None
+    match ask {
+        .Search => {
+            r.typed = text
+            r.keys = []
+            r.key_table = tui.kit.TableState {}
+            r.answering = false
+            r.viewing = .None
+            inform(mut r, "", false)
+            rescan(mut r)
+        },
+        .Expiry => {
+            let .Some(key) = selected_key(r) else { return }
+            if text.is_empty() {
+                run_words(mut r, [word("PERSIST"), key], true)
+            } else if (try std.num.parse_u64(text)).ok() is .Some(seconds) {
+                run_words(mut r, [word("EXPIRE"), key, word("$seconds")], true)
+            } else {
+                inform(mut r, "Type a number of seconds, or nothing to keep the key forever.", true)
+            }
+        },
+        .Command | .Edit => match split_command(text) {
+            .Err(why) => {
+                inform(mut r, "$why.", true)
+                r.ask = .Some(ask)
+            },
+            .Ok(words) => {
+                if words.is_empty() { return }
+                r.past.retain { old => old != text }
+                r.past.push(text.clone())
+                r.unsaved.push(text)
+                run_words(mut r, words, ask is .Edit)
+            },
+        },
+    }
+}
+
+priv fn line_key(mut r: RedisApp, ask: RedisAsk, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if code == terminal.KEY_ESCAPE {
+        r.ask = .None
+    } else if code == terminal.KEY_ENTER {
+        finish_line(mut r, ask)
+    } else if ask is .Command && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) {
+        // The history: as in a shell, up is older.
+        let n = r.past.len()
+        let at = std.num.min(r.recalled ?? n, n)
+        let to = if code == terminal.KEY_UP { if at > 0 { at - 1 } else { 0 } } else { std.num.min(at + 1, n) }
+        r.recalled = .Some(to)
+        r.line = tui.TextInputState.single_line()
+        if to < n { let _ = r.line.insert(r.past[to]) }
+    } else {
+        let _ = r.line.handle_key(tui.KeyEvent { code, mods, kind })
+    }
+    .Redraw
+}
+
+/// All keys, shown like the answer to a command.
+priv fn redis_help() -> Shown {
+    let cells: Vec<Cell> = []
+    for (key, what) in [(":", "type any Redis command; ↑ and ↓ bring back earlier ones"), ("/", "search for keys: text, or a pattern with * and ?"), ("Tab", "from the keys to the value, and back"),
+        ("Enter", "show one element in full"), ("Esc", "back to the value"), ("e", "change: puts the command in the line, for you to edit"),
+        ("d", "delete the key, or on the right the element"), ("t", "how long the key lives"), ("c", "copy the name or the value"), ("i", "facts about the server"),
+        ("r", "read the keys again"), ("Ctrl-C", "end a command that waits"), ("F9", "the list of connections"), ("Ctrl-Q", "quit")] {
+        cells.push(Cell { name: key.clone(), text: what.clone(), id: [], raw: [] })
+    }
+    Shown { title: "Keys", names: "press", texts: "to", cells }
+}
+
+priv fn answer_with(mut r: RedisApp, move s: Shown) {
+    r.answering = true
+    r.pane = .Value
+    show_there(mut r, move s)
+}
+
+pub fn redis_event(mut r: RedisApp, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    let action = redis_key(mut r, ev, raw)
+    keep_up(mut r)
+    action
+}
+
+priv fn redis_key(mut r: RedisApp, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    match ev {
+        .Paste { span } => {
+            if r.ask is .None { return .None }
+            let from = span.off.to_u64()
+            let text = std.text.from_utf8_slice(raw[from..from + span.len.to_u64()]) ?? ""
+            let _ = r.line.paste(text.replace("\r\n", " ").replace("\n", " "))
+            return .Redraw
+        },
+        .Mouse { kind, .. } => {
+            let step: i64 = if kind == terminal.MOUSE_SCROLL_UP { -3 } else if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { 0 }
+            if step == 0 || r.ask is .Some(_) || r.confirm is .Some(_) { return .None }
+            move_on(mut r, step)
+            return .Redraw
+        },
+        _ => {},
+    }
+    let .Key { kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if hit(ev, 'q', terminal.MOD_CTRL) { return .Quit }
+    if hit(ev, terminal.KEY_F1 + 8) {
+        r.leave = true
+        return .Quit
+    }
+    if hit(ev, 'c', terminal.MOD_CTRL) {
+        if r.saying {
+            r.cancel = true
+            inform(mut r, "Asked the server to stop waiting.", false)
+        } else { inform(mut r, "Nothing is running. Ctrl-Q quits.", false) }
+        return .Redraw
+    }
+    if r.confirm.clone() is .Some((_, words, quiet)) {
+        if hit(ev, 'y') { send_words(mut r, words, quiet) }
+        r.confirm = .None
+        return .Redraw
+    }
+    if r.ask is .Some(ask) { return line_key(mut r, ask, ev) }
+    if hit(ev, terminal.KEY_F1) || hit(ev, '?') {
+        answer_with(mut r, redis_help())
+    } else if hit(ev, ':') {
+        begin_line(mut r, .Command, "")
+    } else if hit(ev, '/') {
+        let typed = r.typed.clone()
+        begin_line(mut r, .Search, typed)
+    } else if hit(ev, 'i') {
+        run_words(mut r, [word("INFO")], false)
+    } else if hit(ev, 'r') {
+        inform(mut r, "", false)
+        r.answering = false
+        rescan(mut r)
+    } else if hit(ev, terminal.KEY_TAB) || hit(ev, terminal.KEY_TAB, terminal.MOD_SHIFT) {
+        r.pane = if r.pane is .Keys { .Value } else { .Keys }
+    } else if hit(ev, 'q') {
+        return .Quit
+    } else if r.pane is .Keys {
+        return keys_key(mut r, ev)
+    } else {
+        return value_key(mut r, ev)
+    }
+    .Redraw
+}
+
+/// Moves in the pane that is in use, and reads more keys when the end comes near.
+priv fn move_on(mut r: RedisApp, step: i64) {
+    if r.pane is .Keys {
+        if r.key_table.move_by(step, r.keys.len(), r.rows) { r.answering = false }
+        more_keys(mut r)
+    } else if r.shown is .Some(s) {
+        if r.whole || s.plain() { scroll_text(mut r, step) } else { let _ = r.cell_table.move_by(step, s.cells.len(), r.rows) }
+    }
+}
+
+priv fn more_keys(mut r: RedisApp) {
+    if r.next != 0 && r.pending == 0 && r.key_table.selected + r.rows >= r.keys.len() {
+        let pattern = key_pattern(r.typed)
+        let from = r.next
+        order(mut r, .Scan { pattern, from, want: KEY_PAGE })
+    }
+}
+
+priv fn scroll_text(mut r: RedisApp, step: i64) {
+    let last = if r.lines.len() > r.rows { r.lines.len() - r.rows } else { 0 }
+    r.top = std.num.clamp(r.top.to_i64() + step, 0, last.to_i64()).to_u64()
+}
+
+priv fn keys_key(mut r: RedisApp, ev: terminal.Event) -> tui.Action {
+    let .Some(key) = selected_key(r) else {
+        if hit(ev, terminal.KEY_ESCAPE) && !r.typed.is_empty() {
+            r.typed = ""
+            rescan(mut r)
+            return .Redraw
+        }
+        return .None
+    }
+    let label = r.keys[r.key_table.selected].label.clone()
+    if hit(ev, terminal.KEY_ENTER) || hit(ev, terminal.KEY_RIGHT) || hit(ev, 'l') {
+        r.pane = .Value
+        r.answering = false
+    } else if hit(ev, terminal.KEY_ESCAPE) {
+        if r.answering { r.answering = false } else if !r.typed.is_empty() {
+            r.typed = ""
+            rescan(mut r)
+        }
+    } else if hit(ev, 'd') {
+        if may_change(mut r) { r.confirm = .Some(("Delete the key ${one_line(label)}?", [word("DEL"), key], true)) }
+    } else if hit(ev, 't') {
+        if may_change(mut r) { begin_line(mut r, .Expiry, "") }
+    } else if hit(ev, 'e') {
+        begin_edit(mut r, key)
+    } else if hit(ev, 'c') {
+        r.copied = .Some(("name of the key", label))
+    } else {
+        let moved = r.key_table.handle_key(ev, r.keys.len(), r.rows)
+        if moved { r.answering = false }
+        // Also at the last key, where nothing moves: new keys are sorted in, often above it.
+        let before = r.pending
+        more_keys(mut r)
+        if !moved && r.pending == before { return .None }
+    }
+    .Redraw
+}
+
+priv fn begin_edit(mut r: RedisApp, key: Vec<u8>) {
+    if !may_change(mut r) { return }
+    let .Some(s) = r.shown.clone() else { return }
+    // The value on screen must belong to this key, and not be an answer or the key before.
+    if r.answering || r.viewing != .Some(key.clone()) || s.title != bytes_text(key) || r.pending > 0 {
+        inform(mut r, "Wait until the value is on screen (Esc goes back to it).", true)
+        return
+    }
+    match edit_line_for(s, key, r.cell_table.selected) {
+        .Ok(text) => {
+            inform(mut r, "", false)
+            begin_line(mut r, .Edit, text)
+        },
+        .Err(why) => inform(mut r, "$why.", true),
+    }
+}
+
+priv fn value_key(mut r: RedisApp, ev: terminal.Event) -> tui.Action {
+    let .Some(s) = r.shown.clone() else {
+        if hit(ev, terminal.KEY_ESCAPE) || hit(ev, terminal.KEY_LEFT) { r.pane = .Keys }
+        return .Redraw
+    }
+    let text = r.whole || s.plain()
+    let row = r.cell_table.selected
+    if hit(ev, terminal.KEY_ESCAPE) || hit(ev, terminal.KEY_LEFT) || hit(ev, 'h') {
+        if r.whole {
+            r.whole = false
+            r.top = 0
+        } else if r.answering {
+            r.answering = false
+            r.viewing = .None
+            r.pane = .Keys
+        } else { r.pane = .Keys }
+    } else if hit(ev, 'c') {
+        if row < s.cells.len() { r.copied = .Some(("value", s.cells[row].text.clone())) }
+    } else if hit(ev, 'e') {
+        if selected_key(r) is .Some(key) { begin_edit(mut r, key) }
+    } else if hit(ev, 'd') {
+        if r.answering || !may_change(mut r) { return .Redraw }
+        if selected_key(r) is .Some(key) {
+            if r.viewing != .Some(key.clone()) || r.pending > 0 { return .None }
+            match remove_words(s, key, row) {
+                .Ok((question, words)) => r.confirm = .Some((question.clone(), words.clone(), true)),
+                .Err(why) => inform(mut r, "$why.", true),
+            }
+        }
+    } else if text {
+        let page = r.rows.to_i64()
+        if hit(ev, terminal.KEY_DOWN) || hit(ev, 'j') { scroll_text(mut r, 1) } else if hit(ev, terminal.KEY_UP) || hit(ev, 'k') { scroll_text(mut r, -1) }
+        else if hit(ev, terminal.KEY_PAGE_DOWN) { scroll_text(mut r, page) } else if hit(ev, terminal.KEY_PAGE_UP) { scroll_text(mut r, -page) }
+        else if hit(ev, 'g') || hit(ev, terminal.KEY_HOME) { r.top = 0 } else if hit(ev, 'G') || hit(ev, terminal.KEY_END) {
+            let all = r.lines.len().to_i64()
+            scroll_text(mut r, all)
+        } else { return .None }
+    } else if hit(ev, terminal.KEY_ENTER) {
+        if row < s.cells.len() { open_whole(mut r) }
+    } else if !r.cell_table.handle_key(ev, s.cells.len(), r.rows) {
+        return .None
+    }
+    .Redraw
+}
+
+priv fn kind_pen(th: tui.Theme, kind: str) -> tui.InkPen {
+    if kind == "string" { th.ok } else if kind == "hash" { th.accent } else if kind == "list" { th.warn } else if kind == "set" || kind == "zset" { th.link } else { th.quiet }
+}
+
+priv fn draw_keys(r: RedisApp, width: u16, mut v: tui.View<RedisMsg>) {
+    let th = v.theme()
+    let on_pane = r.pane is .Keys
+    v.col_keyed("keys", width: .fixed(width), height: .Fill, border: .Rounded, border_color: if on_pane { th.border_focus } else { th.border }, padding: .x(1), clip: true) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text_untrusted(if r.typed.is_empty() { "Keys" } else { "/${r.typed}" }, width: .Fill, height: .fixed(1), foreground: if r.typed.is_empty() { th.title.foreground } else { th.accent.foreground }, bold: true)
+            v.text(if r.typed.is_empty() { "${r.keys.len()} of ${r.total}" } else { "${r.keys.len()}${if r.next != 0 { "+" } else { "" }} found" }, height: .fixed(1), foreground: th.quiet.foreground)
+        }
+        if r.keys.is_empty() {
+            v.text(if r.pending > 0 || !r.ready { "Looking…" } else if r.next != 0 { "None yet. Press r to look again." } else if r.typed.is_empty() { "This database is empty." } else { "No match" }, height: .fixed(1), foreground: th.quiet.foreground)
+        }
+        let (first, end) = r.key_table.visible_bounds(r.keys.len(), r.rows)
+        for i in first..end {
+            let on = i == r.key_table.selected
+            v.indexed(i) { v =>
+                v.row_keyed("k", width: .Fill, height: .fixed(1), gap: 1, background: if on { th.selected } else { tui.Color {} }) { v =>
+                    v.text_untrusted(one_line(r.keys[i].label), width: .Fill, height: .fixed(1), foreground: th.text.foreground, bold: on, cut: .Middle)
+                    v.text_untrusted(r.keys[i].kind, height: .fixed(1), foreground: kind_pen(th, r.keys[i].kind).foreground)
+                }
+                v.on_click(.PickKey(i))
+            }
+        }
+    }
+}
+
+priv fn draw_shown(mut r: RedisApp, width: u64, mut v: tui.View<RedisMsg>) {
+    let th = v.theme()
+    let on_pane = r.pane is .Value
+    v.col_keyed("value", width: .Fill, height: .Fill, border: .Rounded, border_color: if on_pane { th.border_focus } else { th.border }, padding: .x(1), clip: true) { mut v =>
+        let .Some(s) = r.shown else {
+            v.text("The value of the selected key appears here.", height: .fixed(1), foreground: th.quiet.foreground)
+            return
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text_untrusted(one_line(s.title), width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true, cut: .Middle)
+            v.text_untrusted(s.kind, height: .fixed(1), foreground: kind_pen(th, s.kind).foreground)
+            v.text(s.facts, height: .fixed(1), foreground: th.quiet.foreground)
+        }
+        let row = r.cell_table.selected
+        if r.whole || s.plain() {
+            if r.lines_width != width {
+                // Only when the text or the width has changed, not for every frame.
+                r.lines = if row < s.cells.len() { wrap(laid_out(s.cells[row].text), width) } else { [] }
+                r.lines_width = width
+            }
+            for i in r.top..std.num.min(r.top + r.rows, r.lines.len()) { v.text_untrusted(r.lines[i], width: .Fill, height: .fixed(1), foreground: th.text.foreground) }
+            if s.cut && s.plain() && r.top + r.rows >= r.lines.len() { v.text("… the rest is not shown", height: .fixed(1), foreground: th.warn.foreground) }
+            return
+        }
+        let rows = if r.rows > 1 { r.rows - 1 } else { 1 }
+        r.cell_table.clamp(s.cells.len(), rows)
+        let (first, end) = r.cell_table.visible_bounds(s.cells.len(), rows)
+        // The names get as much room as they need, up to 40 cells or half of it all.
+        let label: u64 = std.num.max(ui.tokens.str_width_with(s.names, .Unicode), 1)
+        for i in first..end { label = std.num.max(label, ui.tokens.str_width_with(one_line(s.cells[i].name), .Unicode)) }
+        label = std.num.min(label, std.num.max(std.num.min(width / 2, 40), 1))
+        v.row(width: .Fill, height: .fixed(1), gap: 2, background: th.raised) { v =>
+            if s.kind != "set" { v.text(s.names, width: .fixed(label.to_u16()), height: .fixed(1), foreground: th.title.foreground, bold: true) }
+            v.text(s.texts, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+        }
+        for i in first..end {
+            let on = i == row && on_pane
+            v.indexed(i) { v =>
+                v.row_keyed("c", width: .Fill, height: .fixed(1), gap: 2, background: if on { th.selected } else { tui.Color {} }) { v =>
+                    if s.kind != "set" { v.text_untrusted(one_line(s.cells[i].name), width: .fixed(label.to_u16()), height: .fixed(1), foreground: th.accent.foreground, bold: on) }
+                    v.text_untrusted(one_line(s.cells[i].text), width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                }
+                v.on_click(.PickCell(i))
+            }
+        }
+    }
+}
+
+priv fn redis_hints(r: RedisApp) -> Vec<tui.kit.KeyHint> {
+    let pairs: Vec<(str, str)> = if r.confirm is .Some(_) { [("y", "yes"), ("n", "no")] }
+        else if r.ask is .Some(ask) { if ask is .Command { [("enter", "run"), ("↑↓", "earlier commands"), ("esc", "never mind")] } else { [("enter", if ask is .Search { "search" } else { "run it" }), ("esc", "never mind")] } }
+        else if r.pane is .Keys { [("enter", "value"), ("/", "search"), (":", "command"), ("e", "change"), ("d", "delete"), ("t", "expiry"), ("c", "copy name"), ("i", "server"), ("r", "reload"), ("F9", "databases"), ("F1", "all keys")] }
+        else if r.whole || r.answering { [("↑↓", "move"), ("c", "copy"), (":", "command"), ("esc", "back"), ("F1", "all keys")] }
+        else { [("enter", "in full"), ("e", "change"), ("d", "delete"), ("c", "copy"), (":", "command"), ("esc", "keys"), ("F9", "databases"), ("F1", "all keys")] }
+    let out: Vec<tui.kit.KeyHint> = []
+    for (key, label) in pairs { out.push(tui.kit.KeyHint { key: key.clone(), label: label.clone() }) }
+    out
+}
+
+pub fn draw_redis(mut r: RedisApp, mut v: tui.View<RedisMsg>) {
+    r.now_ns = v.now()
+    let th = v.theme()
+    let cols = v.width().to_u64()
+    let height = v.height().to_u64()
+    // Without the header, the status, the keys, two borders and a title.
+    r.rows = if height > 7 { height - 6 } else { 1 }
+    r.key_table.clamp(r.keys.len(), r.rows)
+    // On a narrow screen only the pane in use is shown.
+    let both = cols >= 80
+    let side = if both { std.num.clamp(cols * 2 / 5, 30, 60) } else { cols }
+    let room = if both { cols - side } else { cols }
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { v =>
+            v.text("blood-pg", foreground: th.accent.foreground, bold: true)
+            v.text_untrusted("${r.place} · database ${r.db}", width: .Fill, height: .fixed(1), foreground: th.text.foreground, cut: .Middle)
+            if r.read_only { v.text("READ-ONLY", foreground: th.ok.foreground, bold: true) }
+            v.text_untrusted("Redis ${r.version}", height: .fixed(1), foreground: th.quiet.foreground)
+        }
+        v.row(width: .Fill, height: .Fill) { mut v =>
+            if both || r.pane is .Keys { draw_keys(r, side.to_u16(), mut v) }
+            if both || r.pane is .Value { draw_shown(mut r, if room > 4 { room - 4 } else { 1 }, mut v) }
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { mut v =>
+            if r.confirm is .Some((question, _, _)) {
+                v.text_untrusted("$question (y/n)", width: .Fill, height: .fixed(1), foreground: th.warn.foreground)
+            } else if r.ask is .Some(ask) {
+                let label = match ask { .Command => "Command:", .Edit => "This will run:", .Search => "Search:", .Expiry => "Seconds to live (nothing: forever):" }
+                v.text(label, height: .fixed(1), foreground: th.accent.foreground, bold: true)
+                let space = cols - std.num.min(ui.tokens.str_width_with(label, .Unicode) + 4, cols - 1)
+                r.line.sync_scroll_with(space.to_u16(), 1, v.width_method)
+                tui.text_input_themed(mut v, "line", mut r.line, "", tui.TextInputOptions { width: .Fill, height: .fixed(1), border: .None, padding: .x(0), disabled: false })
+            } else if r.saying && !r.failed && r.now_ns > r.started_ns + 300_000_000 {
+                v.text("Waiting for the server ${duration(r.now_ns - r.started_ns)} (Ctrl-C ends a command that waits)", width: .Fill, height: .fixed(1), foreground: th.warn.foreground)
+            } else {
+                v.text_untrusted(one_line(r.note), width: .Fill, height: .fixed(1), foreground: if r.failed { th.danger.foreground } else { th.ok.foreground })
+            }
+        }
+        tui.kit.key_hints(mut v, "hints", fitting(redis_hints(r), cols))
+    }
+}

@@ -51,7 +51,11 @@ pub fn load_history(path: str, place: str) -> Result<Vec<str>, str> needs { std.
 }
 
 /// Whether `sql` may be written to disk. Setting a password puts it in the text of the query.
-pub fn may_keep(sql: str) -> bool { sql.len() <= LONGEST && !sql.lower().contains("password") }
+pub fn may_keep(sql: str) -> bool {
+    let text = sql.lower()
+    // In Redis it is `CONFIG SET requirepass` and `ACL SETUSER`.
+    sql.len() <= LONGEST && !text.contains("password") && !text.contains("requirepass") && !text.contains("setuser")
+}
 
 /// Adds `sql` as the latest query on `place`, and says what went wrong if it fails. It reads the
 /// file again first, because another window may have added to it.

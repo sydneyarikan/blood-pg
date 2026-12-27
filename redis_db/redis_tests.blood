@@ -1,0 +1,233 @@
+/// Tests for Redis: commands as text, what is safe, and the screen.
+///
+/// `press_r` and `type_r` press keys, `reply_r` hands in what the background would have sent, and
+/// `seen` is the screen. No server is needed.
+namespace blood_pg
+
+priv fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if split_command(line) is .Ok(words) { for w in words { out.push(bytes_text(w)) } }
+    out
+}
+
+test "a command is split like redis-cli does" {
+    assert words_of("SET  a:1 \"two words\" 'it\\'s'") == ["SET", "a:1", "two words", "it's"]
+    assert words_of("ECHO \"\" ''") == ["ECHO", "", ""]
+    assert words_of("ECHO \"a\\nb\\t\\\"\\\\\"") == ["ECHO", "a\nb\t\"\\"]
+    assert split_command("ECHO \"\\x00\\xfF\"") == .Ok([word("ECHO"), [0, 255]])
+    assert split_command("ECHO \"open") is .Err(_)
+    assert split_command("ECHO \"a\"b") is .Err(_)
+    assert split_command("   ") == .Ok([])
+}
+
+test "every value can be written and read again" {
+    let every: Vec<u8> = []
+    for b in 0..256u64 { every.push(b.to_u8()) }
+    let tricky: Vec<Vec<u8>> = [word(""), word("plain:1"), word("two words"), word("\"q\" 'q' \\ \n\r\t"), word("wörld 世界 😀"), [0, 1, 127, 128, 255], every, word("{\"a\": [1, \"x\"]}"), word("$$HOME \\x41")]
+    for w in tricky { assert split_command(quote_word(w)) == .Ok([w.clone()]) }
+    assert command_text([word("SET"), word("a b"), word("1")]) == "SET \"a b\" 1"
+}
+
+test "commands that would confuse or destroy are noticed" {
+    for line in ["subscribe x", "MONITOR", "multi", "hello 2", "Quit", "client reply off"] { if split_command(line) is .Ok(w) { assert refused(w) is .Some(_) } }
+    for line in ["get x", "client list", "set multi 1"] { if split_command(line) is .Ok(w) { assert refused(w) is .None && drastic(w, 0) is .None } }
+    for line in ["flushall", "FLUSHDB async", "shutdown nosave", "config set maxmemory 1", "script flush"] { if split_command(line) is .Ok(w) { assert drastic(w, 3) is .Some(_) } }
+    assert only_looks([word("config"), word("get"), word("*")]) && !only_looks([word("config"), word("set")]) && !only_looks([word("eval")])
+    assert !may_keep("CONFIG SET requirepass x") && may_keep("GET x")
+}
+
+test "searches and lifetimes are put into words" {
+    assert key_pattern("") == "" && key_pattern("user") == "*user*" && key_pattern("user:*") == "user:*"
+    assert life_told(-1) == "never expires" && life_told(500) == "expires in 500 ms" && life_told(90_000) == "expires in 90 s" && life_told(7_200_000) == "expires in 2 h"
+    assert filled_databases("# Keyspace\r\ndb0:keys=1,expires=0\r\ndb12:keys=5\r\n") == [0, 12]
+}
+
+test "nested answers become lines" {
+    let cells: Vec<Cell> = []
+    let inner: redis.Value = .Array([.Int(5), .Null])
+    let entry = redis.MapEntry { key: .SimpleString("k"), value: .Bool(true) }
+    answer_cells(.Array([.Bulk(word("x")), inner, .Map([entry]), .Array([])]), "", mut cells)
+    let out: Vec<str> = []
+    for c in cells { out.push("${c.name}=${c.text}") }
+    assert out == ["1=x", "2.1=5", "2.2=(nil)", "3.k=true", "4=(empty)"]
+}
+
+priv fn reply_r(mut r: RedisApp, move msg: RedisMsg) {
+    let _ = redis_update(mut r, move msg)
+    let _ = redis_update(mut r, .Idle)
+}
+
+priv fn press_r(mut r: RedisApp, code: u32, mods: u8 = 0) -> tui.Action { redis_event(mut r, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, []) }
+
+priv fn type_r(mut r: RedisApp, text: str) {
+    for c in text.chars() { let _ = press_r(mut r, c) }
+    let _ = press_r(mut r, terminal.KEY_ENTER)
+}
+
+priv fn key_row(name: str, kind: str) -> KeyRow { KeyRow { key: word(name), label: name.clone(), kind: kind.clone() } }
+
+priv fn hash_of(name: str) -> Shown {
+    Shown { title: name.clone(), kind: "hash", facts: "2 fields", names: "field", texts: "value", cells: [Cell { name: "a", text: "1", id: word("a"), raw: word("1") }, Cell { name: "b c", text: "two\nlines", id: word("b c"), raw: word("two\nlines") }] }
+}
+
+/// A screen with three keys, whose first one is a hash.
+priv fn with_keys(read_only: bool = false) -> RedisApp {
+    let r = RedisApp { place: "shop/redis", read_only }
+    let _ = redis_update(mut r, .Ready { version: "8.0", id: 7 })
+    r.jobs = []
+    reply_r(mut r, .Keys { list: [key_row("user:2", "string"), key_row("cart:1", "hash"), key_row("user:1", "string")], next: 0, fresh: true, total: 3 })
+    r.jobs = []
+    reply_r(mut r, .Value(hash_of("cart:1")))
+    r
+}
+
+priv fn seen(mut r: RedisApp) -> tui.TestApp<RedisMsg> {
+    let t = tui.TestApp.new<RedisMsg>(120, 20)
+    t.draw { mut v => draw_redis(mut r, mut v) }
+    t
+}
+
+/// The commands that were ordered, as text.
+priv fn ordered(r: RedisApp) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in r.jobs { match j { .Say { words, .. } => out.push(command_text(words)), .Look(key) => out.push("look ${bytes_text(key)}"), .Scan { pattern, from, .. } => out.push("scan $pattern $from") } }
+    out
+}
+
+test "keys are sorted, and the value of the selected one is read" {
+    let r = with_keys()
+    let t = seen(mut r)
+    assert t.contains("cart:1") && t.contains("2 fields") && t.contains("two⏎lines") && t.contains("3 of 3")
+    let _ = press_r(mut r, terminal.KEY_DOWN)
+    assert ordered(r) == ["look user:1"]
+    // Moving on before the answer reads only the last one.
+    let _ = press_r(mut r, terminal.KEY_DOWN)
+    assert ordered(r).len() == 1
+    reply_r(mut r, .Value(Shown { title: "user:1", kind: "string" }))
+    assert ordered(r) == ["look user:1", "look user:2"]
+}
+
+test "a new page of keys keeps the selection and leaves out doubles" {
+    let r = with_keys()
+    let _ = press_r(mut r, terminal.KEY_DOWN)
+    reply_r(mut r, .Value(Shown { title: "user:1", kind: "string" }))
+    reply_r(mut r, .Keys { list: [key_row("aaa", "set"), key_row("user:1", "string")], next: 5, fresh: false, total: 9 })
+    assert r.keys.len() == 4 && r.key_table.selected == 2 && r.keys[2].label == "user:1"
+    r.jobs = []
+    let _ = press_r(mut r, terminal.KEY_END)
+    assert ordered(r) == ["scan  5"]
+    // Everything new was sorted in above the last key, and there is still more to read.
+    reply_r(mut r, .Keys { list: [key_row("bbb", "set")], next: 6, fresh: false, total: 9 })
+    reply_r(mut r, .Value(Shown { title: "user:2", kind: "string" }))
+    r.jobs = []
+    let _ = press_r(mut r, terminal.KEY_END)
+    assert ordered(r) == ["scan  6"]
+}
+
+test "changing puts the exact command in the line" {
+    let r = with_keys()
+    let _ = press_r(mut r, terminal.KEY_TAB)
+    let _ = press_r(mut r, terminal.KEY_DOWN)
+    let _ = press_r(mut r, 'e')
+    assert r.line.text() == "HSET cart:1 \"b c\" \"two\\nlines\""
+    let _ = press_r(mut r, terminal.KEY_ENTER)
+    assert ordered(r) == ["HSET cart:1 \"b c\" \"two\\nlines\""]
+    reply_r(mut r, .Answer { shown: Shown { title: "HSET x", cells: [Cell { name: "", text: "0", id: [], raw: [] }] }, quiet: true, writes: true, db: 0 })
+    assert !r.answering && r.note == "Done"
+    reply_r(mut r, .Answer { shown: Shown { title: "DEL x", cells: [Cell { name: "", text: "0", id: [], raw: [] }] }, quiet: true, writes: true, db: 0 })
+    assert r.note.starts_with("Nothing changed")
+    let string = Shown { title: "k", kind: "string", life: 5000, cells: [Cell { name: "", text: "v w", id: [], raw: word("v w") }] }
+    assert edit_line_for(string, word("k"), 0) == .Ok("SET k \"v w\" KEEPTTL")
+    string.life = -1
+    assert edit_line_for(string, word("k"), 0) == .Ok("SET k \"v w\"")
+    string.cut = true
+    assert edit_line_for(string, word("k"), 0) is .Err(_)
+    let scores = Shown { title: "z", kind: "zset", cells: [Cell { name: "1.5", text: "ann", id: word("ann"), raw: word("1.5") }] }
+    assert edit_line_for(scores, word("z"), 0) == .Ok("ZADD z 1.5 ann")
+    if remove_words(scores, word("z"), 0) is .Ok((question, words)) { assert question == "Delete ann from z?" && command_text(words) == "ZREM z ann" } else { assert false }
+}
+
+test "deleting asks first, and a read-only connection refuses" {
+    let r = with_keys()
+    let _ = press_r(mut r, 'd')
+    assert seen(mut r).contains("Delete the key cart:1? (y/n)") && r.jobs.is_empty()
+    let _ = press_r(mut r, 'n')
+    assert r.jobs.is_empty()
+    let _ = press_r(mut r, 'd')
+    let _ = press_r(mut r, 'y')
+    assert ordered(r) == ["DEL cart:1"]
+    let locked = with_keys(true)
+    let changing: Vec<u32> = ['d', 'e', 't']
+    for key in changing {
+        let _ = press_r(mut locked, key)
+        assert locked.confirm is .None && locked.ask is .None && locked.note.contains("read-only")
+    }
+}
+
+test "commands are typed, asked about, answered and remembered" {
+    let r = with_keys()
+    let _ = press_r(mut r, ':')
+    type_r(mut r, "get \"open")
+    assert r.ask is .Some(_) && r.note.contains("not closed") && r.jobs.is_empty()
+    let _ = press_r(mut r, terminal.KEY_ESCAPE)
+    let _ = press_r(mut r, ':')
+    type_r(mut r, "flushdb")
+    assert r.jobs.is_empty() && seen(mut r).contains("ALL keys in database 0? (y/n)")
+    let _ = press_r(mut r, terminal.KEY_ESCAPE)
+    let _ = press_r(mut r, ':')
+    type_r(mut r, "select 4")
+    assert ordered(r) == ["select 4"] && r.unsaved == ["flushdb", "select 4"]
+    // A second one has to wait, and Ctrl-C ends the first.
+    let _ = press_r(mut r, 'i')
+    assert ordered(r).len() == 1 && r.failed
+    let _ = press_r(mut r, 'c', terminal.MOD_CTRL)
+    assert r.cancel
+    r.jobs = []
+    reply_r(mut r, .Answer { shown: Shown { title: "select 4", cells: [Cell { name: "", text: "OK", id: [], raw: [] }] }, quiet: false, writes: false, db: 4 })
+    assert r.db == 4 && r.answering && r.keys.is_empty() && ordered(r) == ["scan  0"]
+    let _ = press_r(mut r, ':')
+    let _ = press_r(mut r, terminal.KEY_UP)
+    let _ = press_r(mut r, terminal.KEY_UP)
+    assert r.line.text() == "flushdb"
+}
+
+test "JSON is laid out, and long text can be scrolled" {
+    let r = with_keys()
+    let _ = press_r(mut r, terminal.KEY_DOWN)
+    reply_r(mut r, .Value(Shown { title: "user:1", kind: "string", cells: [Cell { name: "", text: "{\"name\":\"Ann\",\"tags\":[1,2]}", id: [], raw: [] }] }))
+    let t = seen(mut r)
+    assert t.contains("\"name\": \"Ann\"") && r.lines.len() > 3
+}
+
+test "Redis is found in Docker, with its password" {
+    let none: Map<str, str> = Map.new()
+    let env: Map<str, str> = Map.new()
+    env.insert("RP", "from env")
+    assert redis_password(["redis-server", "--requirepass", "x y"], none) == "x y"
+    assert redis_password(["sh", "-c", "redis-server --appendonly yes --requirepass \"$$RP\""], env) == "from env"
+    assert redis_password(["redis-server", "--requirepass", "$${RP}"], env) == "from env"
+    assert redis_password(["redis-server"], env) == ""
+    let text = r#"[{"Id":"r","Name":"/shop-cache-1","State":{"Running":true},"HostConfig":{},"Config":{"Image":"redis:alpine","Cmd":["redis-server","--requirepass","pw"],"ExposedPorts":{"6379/tcp":{}},"Env":[],"Labels":{}},
+ "NetworkSettings":{"Ports":{"6379/tcp":[{"HostIp":"127.0.0.1","HostPort":"6400"}]},"Networks":{}},"Mounts":[]},
+ {"Id":"i","Name":"/ui","State":{"Running":true},"Config":{"Image":"redis/redisinsight","Env":[]}}]"#
+    let secrets: Vec<(u64, str)> = []
+    let found = read_containers(text, mut secrets)
+    assert found.len() == 1 && found[0].engine == "redis" && found[0].port == 6400 && found[0].password == "pw" && found[0].database == "0"
+    let made = read_compose(r#"{"name":"shop","services":{"cache":{"image":"valkey/valkey:8","command":["valkey-server","--requirepass","q"],"ports":[{"target":6379,"published":"6401"}]}}}"#, "/x", "")
+    assert made.len() == 1 && made[0].engine == "redis" && made[0].port == 6401 && made[0].password == "q"
+}
+
+test "a Redis connection can be added by hand" {
+    let p = Picker { list: [] }
+    let _ = tap(mut p, 'a')
+    for c in "cache".chars() { let _ = tap(mut p, c) }
+    let _ = tap(mut p, terminal.KEY_UP)
+    let _ = tap(mut p, ' ')
+    assert shown(mut p, 100, 20).contains("Redis (space: PostgreSQL)")
+    let _ = tap(mut p, terminal.KEY_ENTER)
+    assert p.list == [Saved { name: "cache", port: 6379, user: "", database: "0", engine: "redis" }]
+    assert shown(mut p, 100, 20).contains("redis://127.0.0.1:6379/0")
+    // What only PostgreSQL can do says so.
+    let _ = tap(mut p, 'b')
+    assert p.note.contains("PostgreSQL only") && p.errand is .None
+}
